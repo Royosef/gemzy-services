@@ -48,6 +48,8 @@ class Settings:
     google_gemini_retry_initial_delay: float = 1.0
     google_gemini_retry_max_delay: float = 16.0
     google_gemini_retry_jitter: float = 0.25
+    product_analysis_model: str = "gemini-3-flash-preview"
+    product_analysis_timeout: float = 20.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -136,6 +138,11 @@ class Settings:
                 0.0,
                 float(os.getenv("GOOGLE_GEMINI_RETRY_JITTER", "0.25")),
             ),
+            product_analysis_model=_product_analysis_model(),
+            product_analysis_timeout=max(
+                1.0,
+                float(os.getenv("GENERATION_PRODUCT_ANALYSIS_TIMEOUT", "20")),
+            ),
         )
 
 
@@ -149,3 +156,10 @@ def get_settings() -> Settings:
 
 
 _SETTINGS: Settings | None = None
+
+
+def _product_analysis_model() -> str:
+    """Vision model that reads jewelry references before generation; "off" disables it."""
+
+    value = os.getenv("GENERATION_PRODUCT_ANALYSIS_MODEL", "gemini-3-flash-preview").strip()
+    return "" if value.casefold() in {"", "off", "none", "false", "0"} else value

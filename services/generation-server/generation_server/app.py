@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import logging
+import os
 
 from fastapi import FastAPI, HTTPException, Request, status
 from prompting import PROMPT_TASK_IMAGE_GENERATION_DEFAULTS, resolve_prompt_task
@@ -26,6 +28,16 @@ from .tasks import (
     process_generation_job,
 )
 from .llm_tasks import run_planner_enrichment, run_planner_ranking
+
+# uvicorn only configures its own loggers; without this, INFO logs from the
+# generation_server package (e.g. product analysis results) are dropped.
+_app_logger = logging.getLogger("generation_server")
+_app_logger.setLevel(os.getenv("GENERATION_LOG_LEVEL", "INFO").upper())
+if not _app_logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    _app_logger.addHandler(_handler)
+    _app_logger.propagate = False
 
 app = FastAPI(title="Gemzy Generation Server")
 

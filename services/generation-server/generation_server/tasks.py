@@ -12,6 +12,11 @@ from .prompt_builder import build_negative_prompt, build_prompts, render_prompt_
 from .comfy_runner import ComfyWorkflowRunner
 from .google_runner import GoogleGeminiError, GoogleGeminiRunner
 from .models import GenerationJobPayload, GenerationRequest, GenerationResult
+from .product_analysis import (
+    analyze_product_images,
+    append_product_analysis,
+    apply_product_analysis_to_labels,
+)
 from .settings import Settings, get_settings
 from .storage import ModelImageUnavailable, decode_upload_image, resolve_model_image
 
@@ -206,6 +211,140 @@ def _append_earring_placement_negatives(
         "only one visible ear, profile pose hiding one ear, hair covering either ear"
     )
     return ", ".join(part for part in (negative_prompt.strip(), placement_negatives) if part)
+
+
+# Per-type orientation hints. Image models tend to "correct" a piece toward the
+# most common way that type is worn or photographed; these name the specific
+# axis that drifts for each type.
+_ORIENTATION_HINTS: dict[str, str] = {
+    "ring": (
+        "Ring: read how the center stone or head is set relative to the band. If the stone's long "
+        "axis runs along the band's circumference (east-west), it runs across the finger when worn; "
+        "if it runs at a right angle to the band (north-south), it points along the finger toward "
+        "the fingertip. A pear or teardrop point keeps the same direction relative to the band."
+    ),
+    "necklace": (
+        "Necklace: the centerpiece hangs with the same end up as in the reference, and its front "
+        "faces outward."
+    ),
+    "pendant": (
+        "Pendant: the bail stays on top and the pendant hangs with the same end up and the same face "
+        "forward as in the reference; teardrop and drop shapes keep their point direction."
+    ),
+    "choker": "Choker: the focal element sits centered at the throat, upright as in the reference.",
+    "bracelet": (
+        "Bracelet: the focal element, stone, or charm faces outward and keeps its orientation along "
+        "the wrist as in the reference."
+    ),
+    "watch": (
+        "Watch: the dial sits on top of the wrist, upright and readable, with the crown on the same "
+        "side of the case as in the reference."
+    ),
+    "brooch": "Brooch: pinned upright with the same top edge as in the reference, never tilted or inverted.",
+    "earring": (
+        "Earring: the front faces forward and drops, charms, and teardrop shapes hang in the same "
+        "direction as in the reference."
+    ),
+    "anklet": "Anklet: the focal element or charm faces outward as in the reference.",
+    "cufflinks": "Cufflinks: the decorative face is upright and facing the camera as in the reference.",
+}
+_ORIENTATION_HINT_ALIASES = {
+    "rings": "ring",
+    "earrings": "earring",
+    "cufflink": "cufflinks",
+    "bracelets": "bracelet",
+    "watches": "watch",
+}
+
+
+def _is_pure_jewelry_request(request: GenerationRequest) -> bool:
+    task_type = str(request.style.get("task_type") or request.model.slug).strip().casefold()
+    return task_type.startswith("pure-jewelry") or request.model.slug == "pure-jewelry"
+
+
+def _request_item_types(request: GenerationRequest) -> list[str]:
+    """Canonical item types, one entry per uploaded piece (falls back to style.product)."""
+
+    types = [str(item.type or "").strip().casefold() for item in request.items]
+    types = [value for value in types if value]
+    if not types:
+        product = str(request.style.get("product") or "").strip().casefold()
+        if product:
+            types = [product]
+    return [_ORIENTATION_HINT_ALIASES.get(value, value) for value in types]
+
+
+def _append_product_orientation_and_count(
+    request: GenerationRequest,
+    prompts: list[str],
+) -> list[str]:
+    """Stop on-model images from rotating, flipping, or duplicating uploaded pieces.
+
+    Applies to every jewelry type. Earrings keep their own placement grid, which
+    is appended afterwards and stays authoritative for ear placement.
+    """
+
+    if _is_pure_jewelry_request(request):
+        return prompts
+    item_types = _request_item_types(request)
+    if not item_types:
+        return prompts
+
+    hint_keys = list(dict.fromkeys(key for key in item_types if key in _ORIENTATION_HINTS))
+    hints = " ".join(_ORIENTATION_HINTS[key] for key in hint_keys)
+    count_rule = (
+        "Each uploaded piece appears exactly once"
+        if len(item_types) > 1
+        else "The uploaded piece appears exactly once"
+    )
+    directive = (
+        "PRODUCT ORIENTATION AND COUNT LOCK — Before placing any jewelry, read each reference image "
+        "and note how the piece is oriented relative to its own structure: which way stones, "
+        "settings, motifs, charms, drops, text, and clasps face and point. Worn on the body, each "
+        "piece keeps exactly that orientation. Never rotate, flip, invert, or mirror a piece, and "
+        "never change a stone's setting direction, even if another orientation is more common for "
+        "that jewelry type or stone shape. "
+        f"{hints + ' ' if hints else ''}"
+        f"{count_rule}, unless its reference itself shows a pair. Never mirror a single piece onto "
+        "the opposite hand, finger, wrist, ankle, or side of the body, never turn it into a "
+        "matching pair, and never add jewelry that is not in the references. Earrings follow the "
+        "ear placement grid. This overrides any conflicting pose, camera, crop, or "
+        "creative-direction instruction."
+    )
+    return [f"{prompt}\n\n{directive}" for prompt in prompts]
+
+
+def _append_product_orientation_and_count_negatives(
+    request: GenerationRequest,
+    negative_prompt: str,
+) -> str:
+    """Reject rotated, mirrored, and duplicated pieces for on-model images."""
+
+    if _is_pure_jewelry_request(request):
+        return negative_prompt
+    item_types = _request_item_types(request)
+    if not item_types:
+        return negative_prompt
+
+    parts = [
+        "rotated jewelry, flipped jewelry, mirrored jewelry, upside-down pendant or charm, "
+        "rotated center stone, stone turned to a different setting direction, duplicated jewelry, "
+        "the same piece repeated on both sides of the body, invented matching pair, "
+        "extra jewelry not in the reference"
+    ]
+    ring_count = item_types.count("ring")
+    if ring_count:
+        parts.append(
+            "east-west stone changed to north-south, north-south stone changed to east-west, "
+            "same ring on both hands"
+        )
+    if ring_count == 1:
+        parts.append("rings on multiple fingers")
+    if item_types.count("bracelet") + item_types.count("watch") == 1:
+        parts.append("the same bracelet or watch on both wrists")
+    if "watch" in item_types:
+        parts.append("mirrored watch dial, crown on the wrong side")
+    return ", ".join(part for part in (negative_prompt.strip(), *parts) if part)
 
 
 _JEWELRY_SCALE_RULES = {
@@ -419,6 +558,19 @@ async def process_generation_job(payload: GenerationJobPayload) -> None:
             negative_prompt = str(rendered_prompt.get("negative_prompt") or "")
 
         prompts = _append_jewelry_scale_fidelity(request, prompts)
+        prompts = _append_product_orientation_and_count(request, prompts)
+        product_analyses = await analyze_product_images(
+            request=request,
+            settings=settings,
+            product_images=product_images,
+            product_image_mime_types=product_image_mime_types,
+            product_image_labels=product_image_labels,
+        )
+        prompts = append_product_analysis(prompts, product_analyses)
+        product_image_labels = apply_product_analysis_to_labels(
+            product_image_labels, product_analyses
+        )
+        negative_prompt = _append_product_orientation_and_count_negatives(request, negative_prompt)
         # Placement intentionally comes last: a multi-piece set must never be
         # treated as one combined object by the physical-scale instruction.
         prompts = _append_mismatched_earring_pair_fidelity(request, prompts)
