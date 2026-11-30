@@ -12,6 +12,11 @@ from .prompt_builder import build_negative_prompt, build_prompts, render_prompt_
 from .comfy_runner import ComfyWorkflowRunner
 from .google_runner import GoogleGeminiError, GoogleGeminiRunner
 from .models import GenerationJobPayload, GenerationRequest, GenerationResult
+from .product_analysis import (
+    analyze_product_images,
+    append_product_analysis,
+    apply_product_analysis_to_labels,
+)
 from .settings import Settings, get_settings
 from .storage import ModelImageUnavailable, decode_upload_image, resolve_model_image
 
@@ -554,6 +559,17 @@ async def process_generation_job(payload: GenerationJobPayload) -> None:
 
         prompts = _append_jewelry_scale_fidelity(request, prompts)
         prompts = _append_product_orientation_and_count(request, prompts)
+        product_analyses = await analyze_product_images(
+            request=request,
+            settings=settings,
+            product_images=product_images,
+            product_image_mime_types=product_image_mime_types,
+            product_image_labels=product_image_labels,
+        )
+        prompts = append_product_analysis(prompts, product_analyses)
+        product_image_labels = apply_product_analysis_to_labels(
+            product_image_labels, product_analyses
+        )
         negative_prompt = _append_product_orientation_and_count_negatives(request, negative_prompt)
         # Placement intentionally comes last: a multi-piece set must never be
         # treated as one combined object by the physical-scale instruction.
