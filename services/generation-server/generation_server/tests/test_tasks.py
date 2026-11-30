@@ -722,3 +722,65 @@ async def test_multi_look_generation_can_run_in_parallel_while_preserving_result
         ("result", "result-1", 2),
         ("completed", None, 2),
     ]
+
+
+def _ring_items(count: int) -> list[GenerationItem]:
+    return [
+        GenerationItem(id=f"item-{i}", type="Ring", size="Medium", uploadId=f"upload-{i}")
+        for i in range(1, count + 1)
+    ]
+
+
+def test_on_model_ring_locks_stone_orientation_and_single_ring() -> None:
+    payload = _payload(
+        model_image_uri="https://example.com/original-model.png",
+        model_image_base64="bW9kZWwtaW1hZ2U=",
+    )
+    payload.request.items = _ring_items(1)
+
+    prompts = tasks._append_ring_fidelity(payload.request, ["engine-owned prompt"])
+    negative_prompt = tasks._append_ring_negatives(payload.request, "existing negative")
+
+    assert prompts[0].startswith("engine-owned prompt")
+    assert "RING ORIENTATION AND COUNT LOCK" in prompts[0]
+    assert "east-west setting" in prompts[0]
+    assert "Exactly one ring appears in the image" in prompts[0]
+    assert "Never duplicate a ring onto the other hand" in prompts[0]
+    assert negative_prompt.startswith("existing negative")
+    assert "east-west stone changed to north-south" in negative_prompt
+    assert "same ring on both hands" in negative_prompt
+    assert "rings on multiple fingers" in negative_prompt
+
+
+def test_on_model_multiple_rings_keep_each_once_without_banning_extra_fingers() -> None:
+    payload = _payload(
+        model_image_uri="https://example.com/original-model.png",
+        model_image_base64="bW9kZWwtaW1hZ2U=",
+    )
+    payload.request.items = _ring_items(2)
+
+    prompts = tasks._append_ring_fidelity(payload.request, ["engine-owned prompt"])
+    negative_prompt = tasks._append_ring_negatives(payload.request, "")
+
+    assert "Exactly 2 uploaded rings are provided" in prompts[0]
+    assert "Exactly one ring appears" not in prompts[0]
+    assert "rings on multiple fingers" not in negative_prompt
+    assert "duplicated ring" in negative_prompt
+
+
+def test_ring_rules_skip_pure_jewelry_and_other_items() -> None:
+    pure = _pure_jewelry_payload()
+    pure.request.items = _ring_items(1)
+    assert tasks._append_ring_fidelity(pure.request, ["p"]) == ["p"]
+    assert tasks._append_ring_negatives(pure.request, "n") == "n"
+
+    necklace = _payload(
+        model_image_uri="https://example.com/original-model.png",
+        model_image_base64="bW9kZWwtaW1hZ2U=",
+    )
+    necklace.request.items = [
+        GenerationItem(id="item-1", type="Necklace", size="Medium", uploadId="upload-1")
+    ]
+    necklace.request.style.pop("product", None)
+    assert tasks._append_ring_fidelity(necklace.request, ["p"]) == ["p"]
+    assert tasks._append_ring_negatives(necklace.request, "n") == "n"

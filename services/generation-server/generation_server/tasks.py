@@ -208,6 +208,81 @@ def _append_earring_placement_negatives(
     return ", ".join(part for part in (negative_prompt.strip(), placement_negatives) if part)
 
 
+_RING_TYPES = {"ring", "rings"}
+
+
+def _is_on_model_ring_request(request: GenerationRequest) -> tuple[bool, int]:
+    """Return whether this is an on-model ring request and how many ring items it holds."""
+
+    task_type = str(request.style.get("task_type") or request.model.slug).strip().casefold()
+    is_pure_jewelry = task_type.startswith("pure-jewelry") or request.model.slug == "pure-jewelry"
+    ring_count = sum(
+        1 for item in request.items if str(item.type or "").strip().casefold() in _RING_TYPES
+    )
+    if not ring_count and str(request.style.get("product") or "").strip().casefold() in _RING_TYPES:
+        ring_count = 1
+    return (not is_pure_jewelry and ring_count > 0, ring_count)
+
+
+def _append_ring_fidelity(
+    request: GenerationRequest,
+    prompts: list[str],
+) -> list[str]:
+    """Lock stone orientation and ring count for on-model rings.
+
+    Image models default elongated stones (pear, marquise, oval, emerald) to a
+    north-south setting and tend to mirror a single ring onto both hands.
+    """
+
+    is_on_model_ring, ring_count = _is_on_model_ring_request(request)
+    if not is_on_model_ring:
+        return prompts
+
+    count_rule = (
+        "Exactly one ring appears in the image, worn on one finger of one hand."
+        if ring_count == 1
+        else (
+            f"Exactly {ring_count} uploaded rings are provided; each one appears exactly once, "
+            "and no ring is repeated."
+        )
+    )
+    directive = (
+        "RING ORIENTATION AND COUNT LOCK — Before placing the ring, read the reference image and "
+        "determine how the center stone or head is set relative to the band. If the stone's long "
+        "axis runs along the band's circumference (an east-west setting), it must run across the "
+        "finger when worn, perpendicular to the finger's length. If it runs at a right angle to the "
+        "band (a north-south setting), it points along the finger toward the fingertip. For a pear "
+        "or teardrop stone, keep the point aimed in the same direction relative to the band as in "
+        "the reference. Never rotate the stone, bezel, or head to a different setting direction, "
+        "even if another orientation is more common for that stone shape. "
+        f"{count_rule} Never duplicate a ring onto the other hand or another finger, never mirror "
+        "it into a matching pair, and never add rings that are not in the reference. Unadorned "
+        "fingers stay bare. This overrides any conflicting pose, hand, camera, crop, or "
+        "creative-direction instruction."
+    )
+    return [f"{prompt}\n\n{directive}" for prompt in prompts]
+
+
+def _append_ring_negatives(
+    request: GenerationRequest,
+    negative_prompt: str,
+) -> str:
+    """Reject rotated stones and duplicated rings for on-model rings."""
+
+    is_on_model_ring, ring_count = _is_on_model_ring_request(request)
+    if not is_on_model_ring:
+        return negative_prompt
+
+    ring_negatives = (
+        "rotated center stone, stone turned to a different setting direction, east-west stone "
+        "changed to north-south, north-south stone changed to east-west, duplicated ring, same ring "
+        "on both hands, mirrored ring pair, extra rings not in the reference"
+    )
+    if ring_count == 1:
+        ring_negatives += ", rings on both hands, rings on multiple fingers"
+    return ", ".join(part for part in (negative_prompt.strip(), ring_negatives) if part)
+
+
 _JEWELRY_SCALE_RULES = {
     "very small": (
         "Use the smallest plausible physical scale. The product must occupy only a minimal "
@@ -423,6 +498,8 @@ async def process_generation_job(payload: GenerationJobPayload) -> None:
         # treated as one combined object by the physical-scale instruction.
         prompts = _append_mismatched_earring_pair_fidelity(request, prompts)
         negative_prompt = _append_earring_placement_negatives(request, negative_prompt)
+        prompts = _append_ring_fidelity(request, prompts)
+        negative_prompt = _append_ring_negatives(request, negative_prompt)
 
         runner = _get_runner()
 
