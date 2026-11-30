@@ -724,63 +724,91 @@ async def test_multi_look_generation_can_run_in_parallel_while_preserving_result
     ]
 
 
-def _ring_items(count: int) -> list[GenerationItem]:
-    return [
-        GenerationItem(id=f"item-{i}", type="Ring", size="Medium", uploadId=f"upload-{i}")
-        for i in range(1, count + 1)
-    ]
-
-
-def test_on_model_ring_locks_stone_orientation_and_single_ring() -> None:
+def _on_model_with(*types: str) -> GenerationJobPayload:
     payload = _payload(
         model_image_uri="https://example.com/original-model.png",
         model_image_base64="bW9kZWwtaW1hZ2U=",
     )
-    payload.request.items = _ring_items(1)
+    payload.request.items = [
+        GenerationItem(id=f"item-{i}", type=value, size="Medium", uploadId=f"upload-{i}")
+        for i, value in enumerate(types, start=1)
+    ]
+    return payload
 
-    prompts = tasks._append_ring_fidelity(payload.request, ["engine-owned prompt"])
-    negative_prompt = tasks._append_ring_negatives(payload.request, "existing negative")
 
-    assert prompts[0].startswith("engine-owned prompt")
-    assert "RING ORIENTATION AND COUNT LOCK" in prompts[0]
-    assert "east-west setting" in prompts[0]
-    assert "Exactly one ring appears in the image" in prompts[0]
-    assert "Never duplicate a ring onto the other hand" in prompts[0]
-    assert negative_prompt.startswith("existing negative")
+def test_orientation_lock_applies_to_every_on_model_type() -> None:
+    for jewelry_type in ("Ring", "Pendant", "Bracelet", "Watch", "Brooch", "Necklace", "Anklet"):
+        payload = _on_model_with(jewelry_type)
+
+        prompts = tasks._append_product_orientation_and_count(
+            payload.request, ["engine-owned prompt"]
+        )
+        negative_prompt = tasks._append_product_orientation_and_count_negatives(
+            payload.request, "existing negative"
+        )
+
+        assert prompts[0].startswith("engine-owned prompt"), jewelry_type
+        assert "PRODUCT ORIENTATION AND COUNT LOCK" in prompts[0], jewelry_type
+        assert "The uploaded piece appears exactly once" in prompts[0], jewelry_type
+        assert "Never mirror a single piece onto the opposite hand" in prompts[0], jewelry_type
+        assert negative_prompt.startswith("existing negative"), jewelry_type
+        assert "mirrored jewelry" in negative_prompt, jewelry_type
+        assert "duplicated jewelry" in negative_prompt, jewelry_type
+
+
+def test_single_ring_locks_stone_setting_direction_and_one_hand() -> None:
+    payload = _on_model_with("Ring")
+
+    prompts = tasks._append_product_orientation_and_count(payload.request, ["p"])
+    negative_prompt = tasks._append_product_orientation_and_count_negatives(payload.request, "")
+
+    assert "(east-west), it runs across the finger" in prompts[0]
+    assert "Pendant:" not in prompts[0]
     assert "east-west stone changed to north-south" in negative_prompt
     assert "same ring on both hands" in negative_prompt
     assert "rings on multiple fingers" in negative_prompt
 
 
-def test_on_model_multiple_rings_keep_each_once_without_banning_extra_fingers() -> None:
-    payload = _payload(
-        model_image_uri="https://example.com/original-model.png",
-        model_image_base64="bW9kZWwtaW1hZ2U=",
-    )
-    payload.request.items = _ring_items(2)
+def test_multiple_pieces_each_appear_once_without_banning_extra_fingers() -> None:
+    payload = _on_model_with("Ring", "Ring", "Pendant")
 
-    prompts = tasks._append_ring_fidelity(payload.request, ["engine-owned prompt"])
-    negative_prompt = tasks._append_ring_negatives(payload.request, "")
+    prompts = tasks._append_product_orientation_and_count(payload.request, ["p"])
+    negative_prompt = tasks._append_product_orientation_and_count_negatives(payload.request, "")
 
-    assert "Exactly 2 uploaded rings are provided" in prompts[0]
-    assert "Exactly one ring appears" not in prompts[0]
+    assert "Each uploaded piece appears exactly once" in prompts[0]
+    assert prompts[0].count("Ring:") == 1
+    assert "Pendant: the bail stays on top" in prompts[0]
     assert "rings on multiple fingers" not in negative_prompt
-    assert "duplicated ring" in negative_prompt
+    assert "same ring on both hands" in negative_prompt
 
 
-def test_ring_rules_skip_pure_jewelry_and_other_items() -> None:
-    pure = _pure_jewelry_payload()
-    pure.request.items = _ring_items(1)
-    assert tasks._append_ring_fidelity(pure.request, ["p"]) == ["p"]
-    assert tasks._append_ring_negatives(pure.request, "n") == "n"
-
-    necklace = _payload(
-        model_image_uri="https://example.com/original-model.png",
-        model_image_base64="bW9kZWwtaW1hZ2U=",
+def test_watch_negatives_reject_mirrored_dial_and_both_wrists() -> None:
+    negative_prompt = tasks._append_product_orientation_and_count_negatives(
+        _on_model_with("Watch").request, ""
     )
-    necklace.request.items = [
-        GenerationItem(id="item-1", type="Necklace", size="Medium", uploadId="upload-1")
+
+    assert "crown on the wrong side" in negative_prompt
+    assert "the same bracelet or watch on both wrists" in negative_prompt
+
+
+def test_earrings_defer_count_to_placement_grid_which_stays_last() -> None:
+    payload = _on_model_with("Earrings")
+
+    prompts = tasks._append_product_orientation_and_count(payload.request, ["p"])
+    prompts = tasks._append_mismatched_earring_pair_fidelity(payload.request, prompts)
+
+    assert "unless its reference itself shows a pair" in prompts[0]
+    assert "Earrings follow the ear placement grid" in prompts[0]
+    assert prompts[0].index("PRODUCT ORIENTATION AND COUNT LOCK") < prompts[0].index(
+        "EAR PLACEMENT GRID"
+    )
+
+
+def test_orientation_lock_skips_pure_jewelry() -> None:
+    pure = _pure_jewelry_payload()
+    pure.request.items = [
+        GenerationItem(id="item-1", type="Ring", size="Medium", uploadId="upload-1")
     ]
-    necklace.request.style.pop("product", None)
-    assert tasks._append_ring_fidelity(necklace.request, ["p"]) == ["p"]
-    assert tasks._append_ring_negatives(necklace.request, "n") == "n"
+
+    assert tasks._append_product_orientation_and_count(pure.request, ["p"]) == ["p"]
+    assert tasks._append_product_orientation_and_count_negatives(pure.request, "n") == "n"
