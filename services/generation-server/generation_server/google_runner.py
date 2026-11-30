@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import random
 import re
 import threading
@@ -17,6 +18,8 @@ except ImportError:  # pragma: no cover - optional dependency in test environmen
     genai = None
     genai_types = None
 
+
+logger = logging.getLogger(__name__)
 
 class GoogleGeminiError(RuntimeError):
     """Raised when the Google Gemini API returns an unexpected response."""
@@ -154,6 +157,7 @@ class GoogleGeminiRunner:
 
 
         selected_model = self._next_model()
+        logger.info("Generating look %s with %s", look_index + 1, selected_model)
         generation_config_kwargs: dict[str, Any] = {}
         if selected_model == "gemini-nano-banana-2.1":
             generation_config_kwargs["thinking_config"] = genai_types.ThinkingConfig(
