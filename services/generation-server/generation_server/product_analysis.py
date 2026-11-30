@@ -88,11 +88,15 @@ def _canonical_type(value: str | None) -> str:
     return str(value or "").strip().casefold()
 
 
-def _should_analyze(request: GenerationRequest, settings: Settings) -> bool:
-    if not settings.product_analysis_model or settings.provider != "google_gemini":
-        return False
+def _skip_reason(request: GenerationRequest, settings: Settings) -> str | None:
+    if not settings.product_analysis_model:
+        return "disabled (GENERATION_PRODUCT_ANALYSIS_MODEL is off)"
+    if settings.provider != "google_gemini":
+        return f"provider is {settings.provider}, not google_gemini"
     task_type = _canonical_type(request.style.get("task_type") or request.model.slug)
-    return not (task_type.startswith("pure-jewelry") or request.model.slug == "pure-jewelry")
+    if task_type.startswith("pure-jewelry") or request.model.slug == "pure-jewelry":
+        return "pure-jewelry request"
+    return None
 
 
 def _build_client(settings: Settings) -> object | None:
@@ -149,12 +153,20 @@ async def analyze_product_images(
     """Analyze each uploaded reference. Returns one entry per image (None when unavailable)."""
 
     empty: list[ProductAnalysis | None] = [None] * len(product_images)
-    if not product_images or not _should_analyze(request, settings):
+    reason = "no product images" if not product_images else _skip_reason(request, settings)
+    if reason:
+        logger.info("Product analysis skipped: %s", reason)
         return empty
 
     client = _build_client(settings)
     if client is None:
+        logger.warning("Product analysis skipped: no Gemini credentials configured")
         return empty
+    logger.info(
+        "Product analysis starting: %s reference(s) with %s",
+        len(product_images),
+        settings.product_analysis_model,
+    )
 
     async def _run(index: int) -> ProductAnalysis | None:
         try:
