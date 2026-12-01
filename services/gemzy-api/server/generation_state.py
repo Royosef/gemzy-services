@@ -73,6 +73,26 @@ class GenerationJob:
 
 _JOBS: Dict[str, GenerationJob] = {}
 _LOCK = RLock()
+_TERMINAL_LISTENERS: list = []
+
+
+def register_terminal_listener(listener) -> None:
+    """Call ``listener(job)`` after a job is marked completed or failed.
+
+    Listeners must be idempotent (terminal marks can repeat) and must not
+    raise; failures are logged and never affect the job itself.
+    """
+
+    if listener not in _TERMINAL_LISTENERS:
+        _TERMINAL_LISTENERS.append(listener)
+
+
+def _notify_terminal(job: "GenerationJob") -> None:
+    for listener in list(_TERMINAL_LISTENERS):
+        try:
+            listener(job)
+        except Exception:
+            logger.exception("Terminal listener failed for job %s", job.id)
 
 _NON_PERSISTED_FIELDS = {"lifecycle_lock", "persist_lock", "results", "created_at", "updated_at"}
 
@@ -226,6 +246,8 @@ def _record_analytics(job, terminal=False, strict=False, persist=True):
 
 
 def _record_analytics_events(job, terminal=False, strict=False):
+    if job.job_type == "batch":  # consumer funnel analytics only
+        return
     if terminal:
         job.analytics_terminal_pending = True
     if (terminal and job.analytics_terminal_recorded) or (not terminal and job.analytics_started_recorded):
@@ -383,6 +405,7 @@ def mark_completed(job: GenerationJob) -> None:
         job.completed_looks = max(job.completed_looks, job.total_looks)
         job.touch()
     save_job(job)
+    _notify_terminal(job)
 
 
 def mark_failed(job: GenerationJob, error: str | None = None) -> None:
@@ -392,6 +415,7 @@ def mark_failed(job: GenerationJob, error: str | None = None) -> None:
             job.errors.append(error)
         job.touch()
     save_job(job)
+    _notify_terminal(job)
 
 
 def evict_job(job_id: str) -> None:

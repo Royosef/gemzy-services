@@ -113,7 +113,7 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from .rate_limit import limiter
 
-from .business.orgs_router import router as business_orgs_router
+from .business.routers import BUSINESS_ROUTERS
 
 app = FastAPI(title="Gemzy BFF")
 
@@ -136,7 +136,8 @@ app.include_router(content.collections_router)
 app.include_router(content.models_router)
 # Generation endpoints
 app.include_router(generations.router)
-app.include_router(business_orgs_router)
+for _business_router in BUSINESS_ROUTERS:
+    app.include_router(_business_router)
 app.include_router(inspirations.router)
 app.include_router(web_purchase.router)
 app.include_router(looks.router)
@@ -420,6 +421,54 @@ async def start_generation_sweeper() -> None:
             await asyncio.sleep(interval)
 
     _generation_sweeper_task = asyncio.create_task(sweeper(), name="generation-sweeper")
+
+
+_business_engine_task: asyncio.Task | None = None
+
+
+@app.on_event("startup")
+async def start_business_engine() -> None:
+    """Gemzy Business batch engine: dispatch, recovery and quality checks.
+
+    Only runs with BUSINESS_API_ENABLED. Batch work needs durable jobs, so it
+    also expects GENERATION_JOB_PERSISTENCE=true.
+    """
+
+    from .business.core import business_api_enabled
+    from .business.engine import engine_tick, register
+
+    global _business_engine_task
+    if not business_api_enabled():
+        return
+    register()
+    from .generation_store import persistence_enabled
+
+    if not persistence_enabled():
+        logger.warning("Gemzy Business is on without GENERATION_JOB_PERSISTENCE; batch jobs won't survive restarts")
+    try:
+        interval = max(2.0, float(os.getenv("BUSINESS_ENGINE_INTERVAL_SECONDS", "5")))
+    except ValueError:
+        interval = 5.0
+
+    async def loop() -> None:
+        while True:
+            try:
+                await engine_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Business engine tick failed; will retry")
+            await asyncio.sleep(interval)
+
+    _business_engine_task = asyncio.create_task(loop(), name="business-engine")
+
+
+@app.on_event("shutdown")
+async def stop_business_engine() -> None:
+    if _business_engine_task:
+        _business_engine_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _business_engine_task
 
 
 @app.on_event("shutdown")

@@ -521,6 +521,8 @@ def _dims_payload(dims: Any) -> dict[str, int] | None:
 
 
 def _publish_generation_completed_notification(job: GenerationJob) -> None:
+    if job.job_type == "batch":  # Gemzy Business runs report in the run view
+        return
     params = {"jobId": job.id}
     if job.unsaved_collection_id:
         params["collectionId"] = job.unsaved_collection_id
@@ -540,6 +542,8 @@ def _publish_generation_completed_notification(job: GenerationJob) -> None:
 
 
 def _publish_generation_failed_notification(job: GenerationJob) -> None:
+    if job.job_type == "batch":
+        return
     publish_app_notification(
         category="personal",
         kind="generation_failed",
@@ -819,7 +823,8 @@ def _apply_generation_credit_refund(
 
 
 def _refund_unfinished_reserved_credits(job: GenerationJob) -> int | None:
-    if _is_guest_user_id(job.user_id):
+    # Batch jobs are paid from the org ledger, never from profile credits.
+    if _is_guest_user_id(job.user_id) or job.job_type == "batch":
         return None
 
     with job.lifecycle_lock:
@@ -1346,6 +1351,10 @@ def _persist_generation_result(
     """Upload a generation result to storage and persist it in the database."""
 
     image_bytes = _decode_generation_image(incoming)
+    if job.job_type == "batch":
+        from .business.engine import persist_batch_result
+
+        return persist_batch_result(job, image_bytes)
 
     storage_path: str | None = None
     preview_url: str | None = None
@@ -2961,9 +2970,14 @@ def list_generation_jobs(
 ) -> GenerationJobListResponse:
     """The signed-in user's recent generation jobs, from any device (newest first)."""
 
-    jobs = list_jobs_for_user(
-        user.id, since=datetime.utcnow() - JOB_LIST_WINDOW, limit=JOB_LIST_LIMIT
-    )
+    jobs = [
+        job
+        for job in list_jobs_for_user(
+            user.id, since=datetime.utcnow() - JOB_LIST_WINDOW, limit=JOB_LIST_LIMIT
+        )
+        # Business batch attempts belong to their run, not the consumer job list.
+        if job.job_type != "batch"
+    ]
     summaries = []
     for job in jobs:
         state = to_response(job)
