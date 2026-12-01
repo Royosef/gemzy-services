@@ -19,6 +19,13 @@ def isolate_analytics(monkeypatch):
     monkeypatch.setenv("ANALYTICS_ENABLED", "false")
 
 
+@pytest.fixture(autouse=True)
+def isolate_generation_persistence(monkeypatch):
+    # Never write generation jobs to a real database from a developer's .env.
+    # Persistence tests opt in explicitly with a fake store.
+    monkeypatch.setenv("GENERATION_JOB_PERSISTENCE", "false")
+
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))

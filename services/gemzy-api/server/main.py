@@ -384,6 +384,49 @@ async def start_analytics_worker() -> None:
             await asyncio.sleep(10)
     _analytics_worker_task = asyncio.create_task(worker(), name="analytics-outbox")
 
+_generation_sweeper_task: asyncio.Task | None = None
+
+
+@app.on_event("startup")
+async def start_generation_sweeper() -> None:
+    """Recover persisted generation jobs whose worker went silent.
+
+    Re-dispatches a job when nothing was delivered for it yet, otherwise fails it
+    and refunds unfinished looks. Runs only with GENERATION_JOB_PERSISTENCE on.
+    """
+
+    from .generation_store import persistence_enabled
+    from .generations import sweep_stale_generations
+
+    global _generation_sweeper_task
+    if not persistence_enabled():
+        return
+    try:
+        interval = max(15.0, float(os.getenv("GENERATION_SWEEP_INTERVAL_SECONDS", "60")))
+    except ValueError:
+        interval = 60.0
+
+    async def sweeper() -> None:
+        while True:
+            try:
+                await sweep_stale_generations()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Generation sweeper run failed; will retry")
+            await asyncio.sleep(interval)
+
+    _generation_sweeper_task = asyncio.create_task(sweeper(), name="generation-sweeper")
+
+
+@app.on_event("shutdown")
+async def stop_generation_sweeper() -> None:
+    if _generation_sweeper_task:
+        _generation_sweeper_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _generation_sweeper_task
+
+
 @app.on_event("shutdown")
 async def stop_analytics_worker() -> None:
     if _analytics_worker_task:

@@ -388,6 +388,26 @@ CREATE TABLE IF NOT EXISTS generation_credit_refunds (
 
 ALTER TABLE generation_credit_refunds ENABLE ROW LEVEL SECURITY;
 
+CREATE TABLE IF NOT EXISTS generation_jobs (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  job_type TEXT NOT NULL DEFAULT 'generation',
+  status TEXT NOT NULL,
+  dispatch_attempt INTEGER NOT NULL DEFAULT 1 CHECK (dispatch_attempt >= 1),
+  snapshot JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS generation_jobs_user_created_idx
+  ON generation_jobs (user_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS generation_jobs_active_updated_idx
+  ON generation_jobs (updated_at)
+  WHERE status IN ('queued', 'in_progress');
+
+ALTER TABLE generation_jobs ENABLE ROW LEVEL SECURITY;
+
 CREATE TABLE IF NOT EXISTS push_notification_logs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   notification_id UUID REFERENCES app_notifications(id) ON DELETE SET NULL,
