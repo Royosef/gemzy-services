@@ -113,6 +113,8 @@ from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from .rate_limit import limiter
 
+from .business.orgs_router import router as business_orgs_router
+
 app = FastAPI(title="Gemzy BFF")
 
 # CORS Configuration
@@ -134,6 +136,7 @@ app.include_router(content.collections_router)
 app.include_router(content.models_router)
 # Generation endpoints
 app.include_router(generations.router)
+app.include_router(business_orgs_router)
 app.include_router(inspirations.router)
 app.include_router(web_purchase.router)
 app.include_router(looks.router)
