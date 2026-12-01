@@ -91,3 +91,34 @@ async def test_worker_exception_does_not_stop_queue(caplog: pytest.LogCaptureFix
         )
     finally:
         await queue.stop()
+
+
+@pytest.mark.anyio
+async def test_interactive_jobs_run_before_queued_batch_jobs() -> None:
+    processed: list[str] = []
+    gate = asyncio.Event()
+
+    async def worker(payload: GenerationJobPayload) -> None:
+        if payload.job.id == "blocker":
+            await gate.wait()
+        processed.append(payload.job.id)
+
+    def batch(job_id: str) -> GenerationJobPayload:
+        payload = _payload(job_id)
+        payload.job.priority = "batch"
+        return payload
+
+    queue = GenerationQueue(worker, concurrency=1)
+    await queue.start()
+    try:
+        await queue.enqueue(_payload("blocker"))
+        await asyncio.sleep(0)  # the single worker is now busy
+        await queue.enqueue(batch("batch-1"))
+        await queue.enqueue(batch("batch-2"))
+        await queue.enqueue(_payload("consumer-1"))  # no priority field = interactive
+        gate.set()
+        await asyncio.wait_for(queue._queue.join(), timeout=1)
+
+        assert processed == ["blocker", "consumer-1", "batch-1", "batch-2"]
+    finally:
+        await queue.stop()

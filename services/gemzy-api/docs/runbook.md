@@ -48,6 +48,44 @@ so they are failed and refunded on staleness instead of re-sent.
 **Disable / rollback:** set `GENERATION_JOB_PERSISTENCE=false`. Behaviour returns
 to memory-only, and the table can stay in place.
 
+## Gemzy Business
+
+Web-only B2B features (organizations, catalog import, batch runs, review, brand
+presets) live under `/business/v1` and are **off** unless
+`BUSINESS_API_ENABLED=true`. Consumer endpoints and profile credits are
+unaffected either way.
+
+**Enable (per environment):**
+1. Turn on durable jobs first (see above). Batch attempts are generation jobs.
+2. Apply `sql/058`–`061` in order. 058 backfills a personal organization for
+   every existing user, and a trigger creates one for each new profile.
+3. Make sure the business bucket (`GCS_BUSINESS_BUCKET`, falling back to
+   `GCS_COLLECTIONS_APP_BUCKET`) is **private**. Keys are `orgs/{org_id}/...`.
+   Add a lifecycle rule deleting `orgs/*/uploads/` after 2 days (raw import
+   uploads are deleted after processing; this catches abandoned ones).
+4. Set `BUSINESS_API_ENABLED=true` and redeploy gemzy-api. Deploy
+   generation-server too: it adds `/qc/evaluate` and serves interactive jobs
+   ahead of `priority: "batch"` jobs (older payloads are treated as interactive).
+
+**Onboarding a pilot brand (staff with `profiles.is_admin`):**
+- `POST /business/v1/admin/orgs {name, ownerUserId}` creates the business org
+  with the owner and a default brand.
+- `POST /business/v1/admin/orgs/{id}/credits {amount, note, idempotencyKey}`
+  grants pilot credits (a negative amount adjusts down and never goes below 0).
+- `PATCH /business/v1/admin/orgs/{id}` changes the limits (`maxSlotsPerRun`,
+  default 1,000; `maxConcurrentJobs`, default 4), or suspends the org.
+
+**Engine:** every `BUSINESS_ENGINE_INTERVAL_SECONDS` it recovers stuck slots,
+dispatches pending slots (per-org cap, global cap `BUSINESS_GLOBAL_MAX_INFLIGHT`,
+round-robin across orgs) and runs quality checks. A technical failure is retried
+up to `BUSINESS_SLOT_MAX_ATTEMPTS` at no charge. A run reserves its full quote up
+front, settles per delivered image (and per completed check), and returns the
+rest when it finishes or is cancelled. The ledger is `org_credit_ledger`, which
+is append-only and idempotent by `op_key`.
+
+**Logs to watch:** `Business engine tick failed`, `Dispatch failed for slot`,
+`QC evaluator returned`, `Failed to record audit event`.
+
 ## Monitoring & Observability
 
 - **Health Check**:
