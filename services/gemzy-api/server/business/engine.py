@@ -128,6 +128,28 @@ def creative_exclusions(config: dict[str, Any]) -> str:
     return ", ".join(p for p in parts if p)
 
 
+MAX_SOURCE_BYTES_FOR_DISPATCH = 10 * 1024 * 1024
+DISPATCH_MAX_SIDE = 2048  # generation downsizes to this anyway (generations.MAX_IMAGE_DIMENSION)
+
+
+def fit_for_generation(data: bytes, mime: str | None) -> tuple[bytes, str]:
+    """Shrink very large catalog originals so they pass the generation upload
+    limit (~15 MB base64); smaller files are sent untouched."""
+
+    if len(data) <= MAX_SOURCE_BYTES_FOR_DISPATCH:
+        return data, mime or "image/png"
+    with Image.open(io.BytesIO(data)) as img:
+        img.load()
+        copy = img.copy()
+    copy.thumbnail((DISPATCH_MAX_SIDE, DISPATCH_MAX_SIDE), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    if copy.mode in ("RGBA", "LA", "P"):
+        copy.save(out, format="PNG", optimize=True)
+        return out.getvalue(), "image/png"
+    copy.convert("RGB").save(out, format="JPEG", quality=95, subsampling=0)
+    return out.getvalue(), "image/jpeg"
+
+
 def build_generation_payload(slot: dict[str, Any], run: dict[str, Any]):
     """CreateGenerationPayload for one slot attempt (inputs from the frozen
     resolved config)."""
@@ -141,14 +163,14 @@ def build_generation_payload(slot: dict[str, Any], run: dict[str, Any]):
         key = source["key"]
         if not storage.key_belongs_to_org(key, str(slot["org_id"])):
             raise RuntimeError("source outside org")
-        data = storage.store().get(key)
+        data, mime = fit_for_generation(storage.store().get(key), source.get("mime"))
         upload_id = f"upload-{source['id']}"
         uploads.append(
             {
                 "id": upload_id,
                 "uri": f"gemzy-business://{source['id']}",
                 "base64": base64.b64encode(data).decode("ascii"),
-                "mimeType": source.get("mime") or "image/png",
+                "mimeType": mime,
                 "fileSize": len(data),
                 "width": source.get("width"),
                 "height": source.get("height"),

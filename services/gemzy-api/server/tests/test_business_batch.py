@@ -583,3 +583,16 @@ def test_other_org_cannot_use_preset(env):
     assert env["s"].as_(other_owner).get(f"/business/v1/orgs/{other['id']}/presets/{preset['id']}").status_code == 404
     assert env["s"].as_(other_owner).get(f"/business/v1/orgs/{other['id']}/presets").json()["presets"] == []
     assert published["currentVersionId"]
+
+
+def test_large_sources_are_shrunk_for_dispatch(monkeypatch):
+    monkeypatch.setattr(engine, "MAX_SOURCE_BYTES_FOR_DISPATCH", 1000)
+    big = png(size=(3000, 1500))
+    data, mime = engine.fit_for_generation(big, "image/png")
+
+    with Image.open(io.BytesIO(data)) as img:
+        assert max(img.size) == 2048 and img.size[0] / img.size[1] == pytest.approx(2.0, rel=0.01)
+    assert mime == "image/jpeg"
+    small = png()
+    monkeypatch.setattr(engine, "MAX_SOURCE_BYTES_FOR_DISPATCH", 10_000_000)
+    assert engine.fit_for_generation(small, "image/png") == (small, "image/png")

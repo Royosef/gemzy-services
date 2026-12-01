@@ -109,13 +109,32 @@ def key_belongs_to_org(key: str, org_id: str) -> bool:
     return key.startswith(f"orgs/{org_id}/") and ".." not in key
 
 
-def read_url(key: str, seconds: int = 900, filename: str | None = None) -> str | None:
-    """Short-lived signed read URL (None when signing is unavailable)."""
+_URL_CACHE: dict[tuple[str, str | None], tuple[str, float]] = {}
+_URL_CACHE_MAX = 5000
+_URL_REUSE_MARGIN = 300  # never hand out a URL with less than 5 minutes left
 
+
+def read_url(key: str, seconds: int = 900, filename: str | None = None) -> str | None:
+    """Short-lived signed read URL (None when signing is unavailable).
+
+    Signing is a network call (IAM signBlob), and run pages poll, so a URL is
+    reused while it still has a comfortable amount of its lifetime left."""
+
+    import time
+
+    now = time.monotonic()
+    cached = _URL_CACHE.get((key, filename))
+    if cached and cached[1] - now > _URL_REUSE_MARGIN:
+        return cached[0]
     try:
-        return store().signed_read_url(key, seconds, filename)
+        url = store().signed_read_url(key, seconds, filename)
     except Exception:
         return None
+    if len(_URL_CACHE) >= _URL_CACHE_MAX:
+        for stale in [k for k, (_, exp) in _URL_CACHE.items() if exp - now <= _URL_REUSE_MARGIN] or list(_URL_CACHE)[: _URL_CACHE_MAX // 2]:
+            _URL_CACHE.pop(stale, None)
+    _URL_CACHE[(key, filename)] = (url, now + seconds)
+    return url
 
 
 def expires_at(seconds: int) -> str:

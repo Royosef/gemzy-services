@@ -864,7 +864,8 @@ def list_slots(
     total = len(rows)
     page = rows[offset : offset + limit]
     return SlotListResponse(
-        slots=slot_views(page, with_sources=True),
+        # Source photos are only needed in the review panel (GET /slots/{id}).
+        slots=slot_views(page, with_sources=False),
         total=total,
         nextOffset=offset + limit if offset + limit < total else None,
     )
