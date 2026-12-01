@@ -1,17 +1,28 @@
-"""In-memory tracking for generation jobs and their progress."""
+"""Tracking for generation jobs and their progress.
+
+Jobs are kept in process memory for fast access and, when
+``GENERATION_JOB_PERSISTENCE`` is on, written through to ``generation_jobs`` so
+they survive restarts and deploys. A job missing from memory is reloaded from
+the database on demand. Persistence is best effort: a database failure is
+logged and the in-memory behaviour continues unchanged.
+"""
 
 from __future__ import annotations
 
+import json
 import logging
 
 from .analytics import record_generation
 
-from dataclasses import dataclass, field
-from datetime import datetime
-from threading import RLock
+from dataclasses import dataclass, field, fields
+from datetime import datetime, timezone
+from threading import Lock, RLock
 from typing import Any, Dict, List, Optional
 
+from . import generation_store
 from .schemas import GenerationResultPayload
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -48,7 +59,13 @@ class GenerationJob:
     analytics_terminal_pending: bool = False
     analytics_terminal_recorded: bool = False
     analytics_context: dict[str, Any] = field(default_factory=dict)
+    # Durable dispatch bookkeeping (see generation_store and the recovery code
+    # in generations.py).
+    dispatch_attempt: int = 1
+    dispatch_url: str | None = None
+    request_ref: str | None = None
     lifecycle_lock: RLock = field(default_factory=RLock, repr=False, compare=False)
+    persist_lock: Lock = field(default_factory=Lock, repr=False, compare=False)
 
     def touch(self) -> None:
         self.updated_at = datetime.utcnow()
@@ -56,6 +73,87 @@ class GenerationJob:
 
 _JOBS: Dict[str, GenerationJob] = {}
 _LOCK = RLock()
+
+_NON_PERSISTED_FIELDS = {"lifecycle_lock", "persist_lock", "results", "created_at", "updated_at"}
+
+
+def _result_snapshot(result: GenerationResultPayload) -> dict[str, Any]:
+    data = result.model_dump()
+    # Inline images are only kept when there is no stored copy to fall back on.
+    if data.get("url") or data.get("storagePath"):
+        data["base64"] = None
+    return data
+
+
+def _to_naive_utc(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _snapshot(job: GenerationJob) -> dict[str, Any]:
+    with _LOCK:
+        data = {
+            f.name: getattr(job, f.name)
+            for f in fields(GenerationJob)
+            if f.name not in _NON_PERSISTED_FIELDS
+        }
+        data["results"] = [_result_snapshot(result) for result in job.results]
+        data["errors"] = list(job.errors)
+    # Round-trip through JSON so the snapshot is always JSONB-safe.
+    return json.loads(json.dumps(data, default=str))
+
+
+def _job_from_row(row: dict[str, Any]) -> GenerationJob:
+    snapshot = dict(row.get("snapshot") or {})
+    known = {f.name for f in fields(GenerationJob)} - _NON_PERSISTED_FIELDS
+    kwargs = {key: value for key, value in snapshot.items() if key in known}
+    kwargs["id"] = row.get("id") or snapshot.get("id")
+    kwargs["user_id"] = row.get("user_id") or snapshot.get("user_id")
+    kwargs["dispatch_attempt"] = int(
+        row.get("dispatch_attempt") or snapshot.get("dispatch_attempt") or 1
+    )
+    job = GenerationJob(**kwargs)
+    job.results = [
+        GenerationResultPayload(**item)
+        for item in snapshot.get("results") or []
+        if isinstance(item, dict)
+    ]
+    job.created_at = _to_naive_utc(row.get("created_at") or snapshot.get("created_at"))
+    job.updated_at = _to_naive_utc(row.get("updated_at") or snapshot.get("updated_at"))
+    return job
+
+
+def save_job(job: GenerationJob) -> None:
+    """Write the job's current state through to the database (best effort)."""
+
+    if not generation_store.persistence_enabled():
+        return
+    # Per-job lock: the snapshot is taken and written in order, so a slower
+    # older write can never overwrite a newer state.
+    with job.persist_lock:
+        try:
+            generation_store.upsert_job_row(
+                job_id=job.id,
+                user_id=job.user_id,
+                job_type=job.job_type,
+                status=job.status,
+                dispatch_attempt=job.dispatch_attempt,
+                snapshot=_snapshot(job),
+                created_at=job.created_at,
+                updated_at=job.updated_at,
+            )
+        except Exception:
+            logger.exception("Failed to persist generation job %s", job.id)
+
+
+def _cache(job: GenerationJob) -> GenerationJob:
+    with _LOCK:
+        return _JOBS.setdefault(job.id, job)
 
 
 def create_job(
@@ -103,11 +201,31 @@ def create_job(
     )
     with _LOCK:
         _JOBS[job_id] = job
-    _record_analytics(job)
+    _record_analytics(job, persist=False)
+    save_job(job)
     return job
 
 
-def _record_analytics(job, terminal=False, strict=False):
+def _analytics_flags(job) -> tuple[bool, bool, bool]:
+    return (
+        job.analytics_started_recorded,
+        job.analytics_terminal_pending,
+        job.analytics_terminal_recorded,
+    )
+
+
+def _record_analytics(job, terminal=False, strict=False, persist=True):
+    before = _analytics_flags(job)
+    try:
+        _record_analytics_events(job, terminal=terminal, strict=strict)
+    finally:
+        # Persist the flags so a job restored after a restart does not send its
+        # analytics events twice.
+        if persist and _analytics_flags(job) != before:
+            save_job(job)
+
+
+def _record_analytics_events(job, terminal=False, strict=False):
     if terminal:
         job.analytics_terminal_pending = True
     if (terminal and job.analytics_terminal_recorded) or (not terminal and job.analytics_started_recorded):
@@ -137,25 +255,64 @@ def retry_generation_analytics():
 
 def get_job(job_id: str) -> Optional[GenerationJob]:
     with _LOCK:
-        return _JOBS.get(job_id)
+        job = _JOBS.get(job_id)
+    if job is not None or not generation_store.persistence_enabled():
+        return job
+    try:
+        row = generation_store.load_job_row(job_id)
+    except Exception:
+        logger.exception("Failed to load generation job %s", job_id)
+        return None
+    if row is None:
+        return None
+    try:
+        return _cache(_job_from_row(row))
+    except Exception:
+        logger.exception("Failed to restore generation job %s", job_id)
+        return None
 
 
 
 def list_jobs_for_user(user_id: str, *, since: datetime, limit: int) -> List[GenerationJob]:
     """The user's jobs created after ``since``, newest first.
 
-    Jobs live in this process's memory, so this only covers jobs since the last restart and on
-    this instance (the API runs as a single instance).
+    With persistence on, this includes jobs from before the last restart. Without it, only jobs
+    held in this process's memory are listed.
     """
 
     with _LOCK:
-        jobs = [job for job in _JOBS.values() if job.user_id == user_id and job.created_at >= since]
-    jobs.sort(key=lambda job: job.created_at, reverse=True)
-    return jobs[:limit]
+        jobs = {
+            job.id: job
+            for job in _JOBS.values()
+            if job.user_id == user_id and job.created_at >= since
+        }
+    if generation_store.persistence_enabled():
+        try:
+            rows = generation_store.list_job_rows_for_user(user_id, since=since, limit=limit)
+        except Exception:
+            logger.exception("Failed to list persisted generation jobs for %s", user_id)
+            rows = []
+        for row in rows:
+            if row.get("id") in jobs:
+                continue
+            try:
+                restored = _cache(_job_from_row(row))
+            except Exception:
+                logger.exception("Failed to restore generation job %s", row.get("id"))
+                continue
+            jobs[restored.id] = restored
+    ordered = sorted(jobs.values(), key=lambda job: job.created_at, reverse=True)
+    return ordered[:limit]
 
 def delete_job(job_id: str) -> bool:
     with _LOCK:
-        return _JOBS.pop(job_id, None) is not None
+        removed = _JOBS.pop(job_id, None) is not None
+    if generation_store.persistence_enabled():
+        try:
+            generation_store.delete_job_row(job_id)
+        except Exception:
+            logger.exception("Failed to delete persisted generation job %s", job_id)
+    return removed
 
 
 def to_response(job: GenerationJob, *, strict_analytics: bool = False) -> dict:
@@ -190,6 +347,7 @@ def mark_started(job: GenerationJob) -> None:
             return
         job.status = "in_progress"
         job.touch()
+    save_job(job)
 
 
 def add_result(job: GenerationJob, result: GenerationResultPayload) -> None:
@@ -202,6 +360,7 @@ def add_result(job: GenerationJob, result: GenerationResultPayload) -> None:
         if job.total_looks:
             job.progress = min(1.0, job.completed_looks / job.total_looks)
         job.touch()
+    save_job(job)
 
 
 def update_progress(job: GenerationJob, progress: float, completed: Optional[int] = None) -> None:
@@ -212,6 +371,7 @@ def update_progress(job: GenerationJob, progress: float, completed: Optional[int
         if completed is not None:
             job.completed_looks = min(job.total_looks, max(job.completed_looks, completed))
         job.touch()
+    save_job(job)
 
 
 def mark_completed(job: GenerationJob) -> None:
@@ -222,6 +382,7 @@ def mark_completed(job: GenerationJob) -> None:
         job.progress = 1.0
         job.completed_looks = max(job.completed_looks, job.total_looks)
         job.touch()
+    save_job(job)
 
 
 def mark_failed(job: GenerationJob, error: str | None = None) -> None:
@@ -230,6 +391,14 @@ def mark_failed(job: GenerationJob, error: str | None = None) -> None:
         if error:
             job.errors.append(error)
         job.touch()
+    save_job(job)
+
+
+def evict_job(job_id: str) -> None:
+    """Drop a job from the in-memory cache only (it stays in the database)."""
+
+    with _LOCK:
+        _JOBS.pop(job_id, None)
 
 
 def reset_jobs() -> None:

@@ -39,16 +39,19 @@ from .content import (
     _resolve_collection_image_variants,
     _user_storage_prefix,
 )
+from . import generation_store
 from .generation_state import (
     GenerationJob,
     add_result,
     create_job,
     delete_job,
+    evict_job,
     get_job,
     list_jobs_for_user,
     mark_completed,
     mark_failed,
     mark_started,
+    save_job,
     to_response,
     update_progress,
 )
@@ -843,16 +846,13 @@ def _refund_unfinished_reserved_credits(job: GenerationJob) -> int | None:
             job.refunded_credit_cost,
             persisted_refunded,
         )
+        save_job(job)
         return remaining
 
 
-def _expire_stale_generation(job: GenerationJob) -> int | None:
-    """Fail an active job after it stops receiving worker events."""
-
-    if job.status not in {"queued", "in_progress"}:
-        return None
+def _generation_stale_timeout_seconds() -> float:
     try:
-        timeout_seconds = max(
+        return max(
             60.0,
             float(
                 os.getenv(
@@ -862,9 +862,140 @@ def _expire_stale_generation(job: GenerationJob) -> int | None:
             ),
         )
     except ValueError:
-        timeout_seconds = float(DEFAULT_GENERATION_STALE_TIMEOUT_SECONDS)
-    if (datetime.utcnow() - job.updated_at).total_seconds() < timeout_seconds:
+        return float(DEFAULT_GENERATION_STALE_TIMEOUT_SECONDS)
+
+
+def _is_stale_generation(job: GenerationJob) -> bool:
+    if job.status not in {"queued", "in_progress"}:
+        return False
+    elapsed = (datetime.utcnow() - job.updated_at).total_seconds()
+    return elapsed >= _generation_stale_timeout_seconds()
+
+
+def _max_dispatch_attempts() -> int:
+    try:
+        return max(1, int(os.getenv("GENERATION_MAX_DISPATCH_ATTEMPTS", "2")))
+    except ValueError:
+        return 2
+
+
+def _can_redispatch(job: GenerationJob) -> bool:
+    """A silent job can be re-sent when nothing was delivered for it yet.
+
+    Partially delivered jobs are not re-sent (that would regenerate looks the
+    user already has); they settle through the normal stale expiry instead.
+    """
+
+    return (
+        generation_store.persistence_enabled()
+        and job.job_type in {"generation", "image_edit"}
+        and bool(job.request_ref)
+        and bool(job.dispatch_url)
+        and not job.results
+        and job.completed_looks <= 0
+        and job.dispatch_attempt < _max_dispatch_attempts()
+    )
+
+
+def _store_dispatch_request(job: GenerationJob, target_url: str, payload: dict[str, Any]) -> None:
+    """Keep what was sent to the worker so a silent job can be re-sent."""
+
+    job.dispatch_url = target_url
+    if not generation_store.persistence_enabled():
+        return
+    try:
+        job.request_ref = generation_store.save_request_payload(job.id, payload)
+    except Exception:
+        logger.exception("Failed to store dispatch request for job %s", job.id)
+        job.request_ref = None
+    save_job(job)
+
+
+async def _redispatch_generation(job: GenerationJob) -> bool:
+    """Re-send a silent job to the worker. Returns True when it was re-sent."""
+
+    expected_attempt = job.dispatch_attempt
+    try:
+        claimed = await asyncio.to_thread(
+            generation_store.claim_redispatch, job.id, expected_attempt
+        )
+    except Exception:
+        logger.exception("Failed to claim re-dispatch for job %s", job.id)
+        return False
+    if not claimed:
+        # Someone else re-dispatched or finished it; the database is the source
+        # of truth, so drop the cached copy and let the next read reload it.
+        evict_job(job.id)
+        return False
+
+    next_attempt = expected_attempt + 1
+    with job.lifecycle_lock:
+        job.dispatch_attempt = next_attempt
+        job.status = "queued"
+        job.touch()
+    save_job(job)
+
+    try:
+        payload = await asyncio.to_thread(generation_store.load_request_payload, job.request_ref)
+        if payload is None:
+            raise RuntimeError("dispatch request is no longer available")
+        payload.setdefault("job", {})["callbackUrl"] = _build_callback_url(job.id, next_attempt)
+        await _forward_generation_request(job.dispatch_url, payload)
+    except Exception:
+        logger.exception(
+            "Re-dispatch attempt %s failed for generation job %s", next_attempt, job.id
+        )
+        # Leave the job active; it expires (fail + refund) once stale again
+        # with no attempts left.
+        return False
+
+    logger.warning(
+        "Re-dispatched silent generation job %s (attempt %s)", job.id, next_attempt
+    )
+    return True
+
+
+async def _recover_stale_generation(job: GenerationJob) -> int | None:
+    """Re-send a silent job when possible, otherwise fail it and refund."""
+
+    if not _is_stale_generation(job):
         return None
+    if _can_redispatch(job):
+        # Whether or not the re-send succeeds, the job stays active: a failed
+        # re-send is retried, or expired once no attempts are left.
+        await _redispatch_generation(job)
+        return None
+    return _expire_stale_generation(job)
+
+
+async def sweep_stale_generations(limit: int = 50) -> int:
+    """Recover persisted jobs whose worker went silent. Returns jobs handled."""
+
+    if not generation_store.persistence_enabled():
+        return 0
+    cutoff = datetime.utcnow() - timedelta(seconds=_generation_stale_timeout_seconds())
+    job_ids = await asyncio.to_thread(
+        generation_store.list_stale_active_job_ids, updated_before=cutoff, limit=limit
+    )
+    handled = 0
+    for job_id in job_ids:
+        job = await asyncio.to_thread(get_job, job_id)
+        if job is None:
+            continue
+        try:
+            await _recover_stale_generation(job)
+            handled += 1
+        except Exception:
+            logger.exception("Failed to recover stale generation job %s", job_id)
+    return handled
+
+
+def _expire_stale_generation(job: GenerationJob) -> int | None:
+    """Fail an active job after it stops receiving worker events."""
+
+    if not _is_stale_generation(job):
+        return None
+    timeout_seconds = _generation_stale_timeout_seconds()
 
     with job.lifecycle_lock:
         if job.status not in {"queued", "in_progress"}:
@@ -928,6 +1059,7 @@ def _refund_cancelled_reserved_looks(job: GenerationJob, looks: int = 1) -> int 
         else:
             job.progress = min(1.0, job.completed_looks / job.total_looks) if job.total_looks else 1.0
             job.touch()
+        save_job(job)
         return remaining
 
 
@@ -968,7 +1100,7 @@ def _resolve_generation_url(override: str | None) -> str:
     return f"{normalized_base}{path}"
 
 
-def _build_callback_url(job_id: str) -> str:
+def _build_callback_url(job_id: str, attempt: int = 1) -> str:
     base = os.getenv("GENERATION_CALLBACK_URL", "").strip()
     if not base:
         raise HTTPException(
@@ -976,7 +1108,12 @@ def _build_callback_url(job_id: str) -> str:
             detail="Generation callback URL is not configured",
         )
 
-    return f"{base.rstrip('/')}/generations/{job_id}/events"
+    url = f"{base.rstrip('/')}/generations/{job_id}/events"
+    # The first dispatch keeps the historical URL; re-dispatches carry their
+    # attempt so events from a superseded attempt can be ignored.
+    if attempt > 1:
+        url = f"{url}?attempt={attempt}"
+    return url
 
 
 def _build_generation_payload(
@@ -2381,6 +2518,10 @@ async def create_image_edit(
         reserved_credit_cost=0 if edit_trial_applied else required_credits,
         credit_cost_per_look=0 if edit_trial_applied else required_credits,
     )
+    # Kept concurrently with the dispatch so it adds no latency for the user.
+    store_task = asyncio.create_task(
+        asyncio.to_thread(_store_dispatch_request, job, target_url, forwarded_payload)
+    )
 
     try:
         response = await _forward_generation_request(target_url, forwarded_payload)
@@ -2398,6 +2539,7 @@ async def create_image_edit(
             _refund_unfinished_reserved_credits(job)
         to_response(job)
         raise
+    await store_task
 
     if response.results:
         for result in response.results:
@@ -2726,6 +2868,10 @@ async def create_generation(
         reserved_credit_cost=0 if is_guest_generation else required_credits,
         credit_cost_per_look=0 if is_guest_generation else COST_PER_LOOK.get(payload.quality, 1),
     )
+    # Kept concurrently with the dispatch so it adds no latency for the user.
+    store_task = asyncio.create_task(
+        asyncio.to_thread(_store_dispatch_request, job, target_url, forwarded_payload)
+    )
 
     try:
         response = await _forward_generation_request(target_url, forwarded_payload)
@@ -2735,6 +2881,7 @@ async def create_generation(
             _refund_unfinished_reserved_credits(job)
         to_response(job)
         raise
+    await store_task
 
     # If the worker replies with immediate results, persist them now.
     if response.results:
@@ -2847,7 +2994,7 @@ async def retrieve_generation(
     if not is_guest_job and (user is None or job.user_id != user.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generation not found")
 
-    remaining_credits = _expire_stale_generation(job)
+    remaining_credits = await _recover_stale_generation(job)
     job_state = to_response(job)
     if remaining_credits is not None:
         job_state["remainingCredits"] = remaining_credits
@@ -2897,6 +3044,7 @@ async def receive_generation_event(
     job_id: str,
     event: GenerationJobEvent,
     request: Request,
+    attempt: int = 1,
 ) -> CreateGenerationResponse:
     """Receive streaming updates from the generation worker."""
 
@@ -2905,6 +3053,21 @@ async def receive_generation_event(
     job = get_job(job_id)
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Generation not found")
+
+    # Callback URLs without ``attempt`` belong to the first dispatch. Once a job
+    # was re-dispatched, events from the superseded attempt must not change it.
+    if attempt < job.dispatch_attempt:
+        logger.info(
+            "Ignoring %s event from superseded attempt %s of generation job %s (current %s)",
+            event.type,
+            attempt,
+            job.id,
+            job.dispatch_attempt,
+        )
+        return CreateGenerationResponse(**to_response(job))
+    if attempt > job.dispatch_attempt:
+        # Another instance re-dispatched this job; follow the newer attempt.
+        job.dispatch_attempt = attempt
 
     remaining_credits: int | None = None
 
