@@ -28,6 +28,7 @@ from .tasks import (
     process_generation_job,
 )
 from .llm_tasks import run_planner_enrichment, run_planner_ranking
+from .qc import QcEvaluateRequest, QcEvaluateResponse, evaluate as evaluate_quality
 
 # uvicorn only configures its own loggers; without this, INFO logs from the
 # generation_server package (e.g. product analysis results) are dropped.
@@ -126,6 +127,13 @@ async def generate_sync(payload: GenerateSyncRequest, request: Request) -> Gener
         
     urls = [r["url"] for r in results if r.get("url")]
     return GenerateSyncResponse(urls=urls, results=results)
+
+
+@app.post("/qc/evaluate", response_model=QcEvaluateResponse)
+async def qc_evaluate(payload: QcEvaluateRequest, request: Request) -> QcEvaluateResponse:
+    """Advisory fidelity check for a Gemzy Business output (never blocks)."""
+    _require_secret(request)
+    return await evaluate_quality(payload, _settings)
 
 
 @app.post("/planner/enrich", response_model=PlannerEnrichResponse)

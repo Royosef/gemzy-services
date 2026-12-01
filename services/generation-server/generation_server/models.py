@@ -71,6 +71,8 @@ class JobMetadata(BaseModel):
     userId: str
     callbackUrl: str
     looks: int
+    # Optional: "batch" jobs (Gemzy Business) yield to interactive jobs.
+    priority: Optional[str] = None
 
 
 class GenerationJobPayload(BaseModel):
