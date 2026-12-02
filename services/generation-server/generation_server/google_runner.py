@@ -11,6 +11,8 @@ import threading
 import time
 from typing import Any, Iterable, Literal, Sequence
 
+from .models import ImageSize
+
 try:
     from google import genai
     from google.genai import types as genai_types
@@ -110,6 +112,7 @@ class GoogleGeminiRunner:
         model_image_mime_type: str | None = None,
         aspect: Literal["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "9:16", "16:9", "21:9"],
         look_index: int,
+        image_size: ImageSize | None = None,
     ) -> bytes:
         return await asyncio.wait_for(
             asyncio.to_thread(
@@ -123,6 +126,7 @@ class GoogleGeminiRunner:
                 model_image_mime_type,
                 aspect,
                 look_index,
+                image_size,
             ),
             timeout=self._timeout,
         )
@@ -138,6 +142,7 @@ class GoogleGeminiRunner:
         model_image_mime_type: str | None,
         aspect: Literal["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "9:16", "16:9", "21:9"],
         look_index: int,
+        image_size: ImageSize | None = None,
     ) -> bytes:
         contents = self._build_contents(
             prompt=prompt,
@@ -164,14 +169,19 @@ class GoogleGeminiRunner:
                 thinking_level="HIGH"
             )
 
+        image_config_kwargs: dict[str, Any] = {
+            "aspect_ratio": aspect,
+            "output_mime_type": "image/png",
+        }
+        # Without image_size Gemini always renders 1K, whatever the user paid for.
+        if image_size is not None:
+            image_config_kwargs["image_size"] = image_size
+
         generation_config = genai_types.GenerateContentConfig(
             temperature=0.2,
             candidate_count=1,
             response_modalities=["IMAGE"],
-            image_config=genai_types.ImageConfig(
-                aspect_ratio=aspect,
-                output_mime_type="image/png",
-            ),
+            image_config=genai_types.ImageConfig(**image_config_kwargs),
             **generation_config_kwargs,
         )
 

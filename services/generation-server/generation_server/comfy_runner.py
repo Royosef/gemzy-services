@@ -172,6 +172,7 @@ class ComfyWorkflowRunner:
         model_image_mime_type: str | None = None,
         aspect: Literal["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "9:16", "16:9", "21:9"],
         look_index: int,
+        image_size: str | None = None,  # ignored: the ComfyUI workflow sizes by aspect
     ) -> bytes:
         return await self._impl.generate(
             prompt=prompt,

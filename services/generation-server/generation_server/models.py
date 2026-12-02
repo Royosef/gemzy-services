@@ -44,6 +44,11 @@ class GenerationItem(BaseModel):
     uploadId: str
 
 
+# Gemini output size for each quality the API forwards ("1080p" -> "1k", ...).
+ImageSize = Literal["1K", "2K", "4K"]
+IMAGE_SIZE_BY_QUALITY: dict[str, ImageSize] = {"1k": "1K", "2k": "2K", "4k": "4K"}
+
+
 class GenerationRequest(BaseModel):
     uploads: list[GenerationUpload]
     items: list[GenerationItem] = Field(default_factory=list)

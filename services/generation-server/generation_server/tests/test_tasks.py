@@ -336,6 +336,7 @@ class _Runner:
         model_image_mime_type=None,
         aspect,
         look_index: int,
+        image_size=None,
     ) -> bytes:
         self.calls.append(
             {
@@ -348,6 +349,7 @@ class _Runner:
                 "model_image_mime_type": model_image_mime_type,
                 "aspect": aspect,
                 "look_index": look_index,
+                "image_size": image_size,
             }
         )
         return b"result-image"
@@ -659,6 +661,7 @@ async def test_multi_look_generation_can_run_in_parallel_while_preserving_result
             model_image_mime_type=None,
             aspect,
             look_index: int,
+            image_size=None,
         ) -> bytes:
             self.calls.append(
                 {
@@ -671,6 +674,7 @@ async def test_multi_look_generation_can_run_in_parallel_while_preserving_result
                     "model_image_mime_type": model_image_mime_type,
                     "aspect": aspect,
                     "look_index": look_index,
+                    "image_size": image_size,
                 }
             )
             self.started.append(look_index)
@@ -812,3 +816,41 @@ def test_orientation_lock_skips_pure_jewelry() -> None:
 
     assert tasks._append_product_orientation_and_count(pure.request, ["p"]) == ["p"]
     assert tasks._append_product_orientation_and_count_negatives(pure.request, "n") == "n"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("quality", "image_size"), [("1k", "1K"), ("2k", "2K"), ("4k", "4K")]
+)
+async def test_generation_requests_the_quality_the_user_chose(
+    monkeypatch: pytest.MonkeyPatch, quality: str, image_size: str
+) -> None:
+    runner = _Runner()
+
+    async def _resolve_model_image(_request, _settings):
+        return b"resolved-model-image"
+
+    async def _safe_send_event(_settings, _job, _event):
+        return None
+
+    monkeypatch.setattr(tasks, "get_settings", _settings)
+    monkeypatch.setattr(tasks, "_get_runner", lambda: runner)
+    monkeypatch.setattr(tasks, "resolve_model_image", _resolve_model_image)
+    monkeypatch.setattr(tasks, "safe_send_event", _safe_send_event)
+    monkeypatch.setattr(
+        tasks,
+        "render_prompt_request",
+        lambda *_args, **_kwargs: {"prompts": ["prompt"], "negative_prompt": "neg"},
+    )
+
+    base_payload = _payload(
+        model_image_uri="https://example.com/original-model.png",
+        model_image_base64="bW9kZWwtaW1hZ2U=",
+    )
+    payload = base_payload.model_copy(
+        update={"request": base_payload.request.model_copy(update={"quality": quality})}
+    )
+
+    await tasks.process_generation_job(payload)
+
+    assert [call["image_size"] for call in runner.calls] == [image_size]
