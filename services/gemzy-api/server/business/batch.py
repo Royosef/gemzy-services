@@ -258,6 +258,8 @@ class Run(BaseModel):
     createdAt: str | None = None
     completedAt: str | None = None
     config: dict[str, Any] = Field(default_factory=dict)
+    # A few recent output thumbnails (list view only).
+    coverUrls: list[str] = Field(default_factory=list)
 
 
 class RunListResponse(BaseModel):
@@ -793,7 +795,28 @@ def list_runs(
     if state:
         query = query.eq("state", state)
     rows = query.order("created_at", desc=True).limit(limit).execute().data or []
-    return RunListResponse(runs=[run_view(r) for r in rows])
+    covers = run_covers([str(r["id"]) for r in rows])
+    return RunListResponse(runs=[run_view(r).model_copy(update={"coverUrls": covers.get(str(r["id"]), [])}) for r in rows])
+
+
+def run_covers(run_ids: list[str], per_run: int = 4) -> dict[str, list[str]]:
+    """Latest output thumbnails per run (signed URLs are cached)."""
+
+    out: dict[str, list[str]] = {}
+    for run_id in run_ids:
+        rows = (
+            db()
+            .table("generated_assets")
+            .select("storage_key,created_at")
+            .eq("run_id", run_id)
+            .order("created_at", desc=True)
+            .limit(per_run)
+            .execute()
+            .data
+            or []
+        )
+        out[run_id] = [u for u in (storage.read_url(r["storage_key"]) for r in rows) if u]
+    return out
 
 
 @router.get("/orgs/{org_id}/batches/{run_id}", response_model=Run)

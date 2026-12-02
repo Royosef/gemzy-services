@@ -57,7 +57,7 @@ unaffected either way.
 
 **Enable (per environment):**
 1. Turn on durable jobs first (see above). Batch attempts are generation jobs.
-2. Apply `sql/058`–`061` in order. 058 backfills a personal organization for
+2. Apply `sql/058`–`062` in order. 058 backfills a personal organization for
    every existing user, and a trigger creates one for each new profile.
 3. Make sure the business bucket (`GCS_BUSINESS_BUCKET`, falling back to
    `GCS_COLLECTIONS_APP_BUCKET`) is **private**. Keys are `orgs/{org_id}/...`.

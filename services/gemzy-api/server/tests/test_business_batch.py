@@ -596,3 +596,110 @@ def test_large_sources_are_shrunk_for_dispatch(monkeypatch):
     small = png()
     monkeypatch.setattr(engine, "MAX_SOURCE_BYTES_FOR_DISPATCH", 10_000_000)
     assert engine.fit_for_generation(small, "image/png") == (small, "image/png")
+
+
+# ---------------------------------------------------------------------------
+# Preset mood board, suggestions and preview history
+# ---------------------------------------------------------------------------
+
+
+def test_palette_colours_compile_and_are_validated(env):
+    client = env["s"].as_(env["owner"])
+    ok = client.post(f"{_base(env)}/presets", json={"name": "Sand", "recipe": {"paletteColors": ["#eeddcc", "#112233"]}})
+    assert ok.status_code == 201, ok.text
+    assert "Key colours: #EEDDCC, #112233" in ok.json()["compiledPreview"]["direction"]
+    bad = client.post(f"{_base(env)}/presets", json={"name": "Bad", "recipe": {"paletteColors": ["red"]}})
+    assert bad.status_code == 422
+
+
+def test_mood_board_upload_limits_and_removal(env):
+    client = env["s"].as_(env["owner"])
+    preset = client.post(f"{_base(env)}/presets", json={"name": "Board"}).json()
+    url = f"{_base(env)}/presets/{preset['id']}/references"
+    added = client.post(url, files=[("files", (f"m{i}.png", png((i * 30, 90, 90), (2400, 1200)), "image/png")) for i in range(2)])
+    assert added.status_code == 200, added.text
+    refs = added.json()["references"]
+    assert len(refs) == 2 and all(r["url"].startswith("https://read.test/orgs/") for r in refs)
+    # Stored downscaled as JPEG, under the org's references area.
+    key = env["fake"].rows("brand_presets", id=preset["id"])[0]["references_json"][0]["key"]
+    assert key.startswith(f"orgs/{env['org']['id']}/references/{preset['id']}/")
+    with Image.open(io.BytesIO(env["blobs"].get(key))) as img:
+        assert img.format == "JPEG" and max(img.size) == 1600
+
+    too_many = client.post(url, files=[("files", (f"x{i}.png", png(), "image/png")) for i in range(5)])
+    assert too_many.status_code == 400
+    not_image = client.post(url, files=[("files", ("x.png", b"nope", "image/png"))])
+    assert not_image.status_code == 400
+
+    removed = client.delete(f"{url}/{refs[0]['id']}")
+    assert removed.status_code == 200 and len(removed.json()["references"]) == 1
+    assert not env["blobs"].exists(key)
+
+
+def test_extract_suggests_a_clean_recipe(env, monkeypatch):
+    from server.business import presets
+
+    client = env["s"].as_(env["owner"])
+    preset = client.post(f"{_base(env)}/presets", json={"name": "Board"}).json()
+    base = f"{_base(env)}/presets/{preset['id']}"
+    assert client.post(f"{base}/extract").status_code == 409
+
+    client.post(f"{base}/references", files=[("files", ("m.png", png(), "image/png"))])
+    seen: list[dict] = []
+
+    async def fake_extract(payload):
+        seen.append(payload)
+        return {
+            "available": True,
+            "summary": "Warm, calm stone.",
+            "recipe": {
+                "mood": "  calm   and warm ",
+                "paletteColors": ["#eeddcc", "not-a-colour"],
+                "lighting": {"direction": "left", "softness": "x" * 900},
+                "exclusions": ["text", "", "logos"],
+                "unexpected": "ignored",
+            },
+        }
+
+    monkeypatch.setattr(presets, "_call_extractor", fake_extract)
+    result = client.post(f"{base}/extract").json()
+    assert result["available"] is True and len(seen[0]["images"]) == 1
+    assert result["recipe"]["mood"] == "calm and warm"
+    assert result["recipe"]["paletteColors"] == ["#EEDDCC"]
+    assert len(result["recipe"]["lighting"]["softness"]) == 400
+    assert result["recipe"]["exclusions"] == ["text", "logos"]
+    # A suggestion only: the draft is unchanged.
+    assert client.get(base).json()["versions"][0]["recipe"]["mood"] is None
+
+    async def broken(_payload):
+        return None
+
+    monkeypatch.setattr(presets, "_call_extractor", broken)
+    assert client.post(f"{base}/extract").json()["available"] is False
+
+
+def test_preview_history_and_run_covers(env):
+    _catalog(env)
+    client = env["s"].as_(env["owner"])
+    preset = client.post(f"{_base(env)}/presets", json={"name": "Noir", "recipe": {"mood": "noir"}}).json()
+    product = next(p for p in env["fake"].rows("products") if p["title"] == "Drop Earrings")
+    run = client.post(
+        f"{_base(env)}/presets/{preset['id']}/preview",
+        json={"items": [{"productId": product["id"]}], "templateKey": "hero", "idempotencyKey": "preview-0002"},
+    ).json()
+    slot = env["fake"].rows("batch_slots", run_id=run["id"])[0]
+    asset_id = "22222222-2222-2222-2222-222222222222"
+    key = f"orgs/{env['org']['id']}/generated/{asset_id}.png"
+    env["fake"].table("generated_assets").insert(
+        {"id": asset_id, "org_id": env["org"]["id"], "run_id": run["id"], "slot_id": slot["id"], "job_id": "j", "storage_key": key, "sha256": "x", "created_at": "2026-12-02T10:00:00+00:00"}
+    ).execute()
+    env["fake"].table("batch_slots").update({"current_asset_id": asset_id, "state": "ready"}).eq("id", slot["id"]).execute()
+
+    previews = client.get(f"{_base(env)}/presets/{preset['id']}/previews").json()["previews"]
+    assert len(previews) == 1
+    assert previews[0]["version"] == 1 and previews[0]["draft"] is True
+    assert previews[0]["images"][0]["url"] == f"https://read.test/{key}"
+    assert previews[0]["images"][0]["productTitle"] == "Drop Earrings"
+
+    runs = client.get(f"{_base(env)}/batches").json()["runs"]
+    assert runs[0]["coverUrls"] == [f"https://read.test/{key}"]

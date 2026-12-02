@@ -7,16 +7,23 @@ versions are immutable; a run freezes the exact version it used.
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import io
 import logging
+import os
 import re
 import uuid
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request, status
+import httpx
+from fastapi import APIRouter, Depends, File, Request, UploadFile, status
+from PIL import Image
 from pydantic import BaseModel, Field
 
+from . import storage
 from .batch import SHOT_TEMPLATES, LaunchPayload, Run, SlotSpec, create_run
-from .catalog import CATEGORIES, WorksetItemRef, _add_items, _validate_refs
+from .catalog import CATEGORIES, InvalidImage, WorksetItemRef, _add_items, _validate_refs, validate_image
 from .core import (
     OrgContext,
     audit,
@@ -59,8 +66,13 @@ class CategoryLook(BaseModel):
     notes: str | None = Field(default=None, max_length=_TEXT)
 
 
+_HEX = r"^#[0-9A-Fa-f]{6}$"
+
+
 class Recipe(BaseModel):
     palette: str | None = Field(default=None, max_length=_TEXT)
+    # Key brand colours as #RRGGBB swatches (optional, max 8).
+    paletteColors: list[Annotated[str, Field(pattern=_HEX)]] = Field(default_factory=list, max_length=8)
     background: str | None = Field(default=None, max_length=_TEXT)
     surfaces: str | None = Field(default=None, max_length=_TEXT)
     lighting: Lighting = Field(default_factory=Lighting)
@@ -92,6 +104,7 @@ def compile_recipe(recipe: dict[str, Any] | Recipe) -> dict[str, Any]:
 
     add("Mood", r.mood)
     add("Palette", r.palette)
+    add("Key colours", ", ".join(c.upper() for c in r.paletteColors))
     add("Background", r.background)
     add("Surfaces and materials", r.surfaces)
     light = ", ".join(_clean(v) for v in (r.lighting.direction, r.lighting.softness, r.lighting.temperature) if _clean(v))
@@ -148,9 +161,45 @@ class Preset(BaseModel):
     updatedAt: str | None = None
 
 
+class PresetReference(BaseModel):
+    id: str
+    url: str | None = None
+    width: int | None = None
+    height: int | None = None
+
+
 class PresetDetail(Preset):
     versions: list[PresetVersion]
     compiledPreview: dict[str, Any] = Field(default_factory=dict)
+    references: list[PresetReference] = Field(default_factory=list)
+
+
+class ExtractResponse(BaseModel):
+    available: bool
+    # Suggested recipe from the mood board (not saved; the editor applies it).
+    recipe: Recipe | None = None
+    summary: str = ""
+
+
+class PreviewImage(BaseModel):
+    slotId: str
+    productTitle: str
+    state: str
+    url: str | None = None
+
+
+class PresetPreviewRun(BaseModel):
+    runId: str
+    version: int | None = None
+    draft: bool = False
+    state: str
+    templateName: str | None = None
+    createdAt: str | None = None
+    images: list[PreviewImage] = Field(default_factory=list)
+
+
+class PresetPreviewList(BaseModel):
+    previews: list[PresetPreviewRun]
 
 
 class PresetListResponse(BaseModel):
@@ -251,7 +300,16 @@ def _detail(row: dict) -> PresetDetail:
         **_preset_view(row, versions).model_dump(),
         versions=[_version_view(v) for v in versions],
         compiledPreview=compile_recipe(latest.get("recipe_json") or {}) if latest else {},
+        references=[
+            PresetReference(id=str(ref["id"]), url=storage.read_url(ref["key"]), width=ref.get("width"), height=ref.get("height"))
+            for ref in _references(row)
+        ],
     )
+
+
+def _references(row: dict) -> list[dict]:
+    refs = row.get("references_json") or []
+    return [r for r in refs if isinstance(r, dict) and r.get("id") and r.get("key")]
 
 
 def _draft(preset_id: str) -> dict | None:
@@ -499,3 +557,218 @@ def preview_preset(preset_id: str, payload: PreviewPayload, request: Request, ct
         qcEnabled=False,
     )
     return create_run(ctx, launch, request=request, preset_override=snapshot, purpose="preset_preview")
+
+
+# ---------------------------------------------------------------------------
+# Mood board: reference images -> suggested recipe
+# ---------------------------------------------------------------------------
+
+MAX_REFERENCES = 6
+_REFERENCE_SIDE = 1600
+
+
+def _shrink_reference(data: bytes) -> tuple[bytes, int, int]:
+    """Validate (strips metadata) and store at most 1600 px as JPEG."""
+
+    clean, _mime, _w, _h = validate_image(data)
+    with Image.open(io.BytesIO(clean)) as img:
+        img.load()
+        copy = img.convert("RGB")
+    copy.thumbnail((_REFERENCE_SIDE, _REFERENCE_SIDE), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    copy.save(out, format="JPEG", quality=90)
+    return out.getvalue(), copy.width, copy.height
+
+
+@router.post("/orgs/{org_id}/presets/{preset_id}/references", response_model=PresetDetail)
+async def add_references(
+    preset_id: str,
+    request: Request,
+    files: list[UploadFile] = File(...),
+    ctx: OrgContext = Depends(get_org_context),
+) -> PresetDetail:
+    authorize(ctx, "presets.manage")
+    row = await asyncio.to_thread(_load_preset, ctx, preset_id)
+    current = _references(row)
+    if len(current) + len(files) > MAX_REFERENCES:
+        raise bad_request(f"A mood board holds up to {MAX_REFERENCES} images.")
+    added: list[dict] = []
+    for upload in files:
+        data = await upload.read(26 * 1024 * 1024)
+        try:
+            image, width, height = await asyncio.to_thread(_shrink_reference, data)
+        except InvalidImage as exc:
+            raise bad_request(f"{upload.filename or 'Image'}: {exc}") from exc
+        ref_id = new_id()
+        key = storage.org_key(ctx.org_id, "references", str(row["id"]), f"{ref_id}.jpg")
+        await asyncio.to_thread(storage.store().put, key, image, "image/jpeg")
+        added.append({"id": ref_id, "key": key, "width": width, "height": height, "createdAt": now_iso()})
+    refs = current + added
+    await asyncio.to_thread(
+        lambda: db().table("brand_presets").update({"references_json": refs, "updated_at": now_iso()}).eq("id", row["id"]).eq("org_id", ctx.org_id).execute()
+    )
+    audit(ctx, "preset.references_added", "brand_preset", str(row["id"]), change={"count": len(added)}, request=request)
+    return await asyncio.to_thread(_detail, {**row, "references_json": refs})
+
+
+@router.delete("/orgs/{org_id}/presets/{preset_id}/references/{reference_id}", response_model=PresetDetail)
+def remove_reference(preset_id: str, reference_id: str, request: Request, ctx: OrgContext = Depends(get_org_context)) -> PresetDetail:
+    authorize(ctx, "presets.manage")
+    row = _load_preset(ctx, preset_id)
+    current = _references(row)
+    target = next((r for r in current if str(r["id"]) == reference_id), None)
+    if target is None:
+        raise not_found("Image not found")
+    refs = [r for r in current if r is not target]
+    db().table("brand_presets").update({"references_json": refs, "updated_at": now_iso()}).eq("id", row["id"]).eq("org_id", ctx.org_id).execute()
+    if storage.key_belongs_to_org(target["key"], ctx.org_id):
+        try:
+            storage.store().delete(target["key"])
+        except Exception:  # noqa: BLE001 - orphaned object is harmless
+            logger.warning("Could not delete reference %s", target["key"])
+    audit(ctx, "preset.reference_removed", "brand_preset", str(row["id"]), request=request)
+    return _detail({**row, "references_json": refs})
+
+
+def _extract_url() -> str | None:
+    explicit = os.getenv("GENERATION_PRESET_EXTRACT_URL", "").strip()
+    if explicit:
+        return explicit
+    base = os.getenv("GENERATION_SERVER_URL", "").strip()
+    return f"{base.rstrip('/')}/presets/extract" if base else None
+
+
+async def _call_extractor(payload: dict[str, Any]) -> dict[str, Any] | None:
+    url = _extract_url()
+    if not url:
+        return None
+    headers: dict[str, str] = {}
+    secret = os.getenv("GENERATION_SHARED_SECRET", "").strip()
+    if secret:
+        headers["X-Generation-Secret"] = secret
+    async with httpx.AsyncClient(timeout=float(os.getenv("BUSINESS_EXTRACT_TIMEOUT", "90"))) as client:
+        response = await client.post(url, json=payload, headers=headers)
+    if response.status_code >= 400:
+        logger.warning("Preset extractor returned %s", response.status_code)
+        return None
+    data = response.json()
+    return data if isinstance(data, dict) else None
+
+
+@router.post("/orgs/{org_id}/presets/{preset_id}/extract", response_model=ExtractResponse)
+async def extract_recipe(preset_id: str, request: Request, ctx: OrgContext = Depends(get_org_context)) -> ExtractResponse:
+    """Suggest a recipe from the mood board. Free; nothing is saved."""
+
+    authorize(ctx, "presets.manage")
+    row = await asyncio.to_thread(_load_preset, ctx, preset_id)
+    refs = [r for r in _references(row) if storage.key_belongs_to_org(r["key"], ctx.org_id)]
+    if not refs:
+        raise conflict("Add a few mood-board images first.", "no_references")
+
+    def load() -> list[dict[str, str]]:
+        return [
+            {"base64": base64.b64encode(storage.store().get(r["key"])).decode("ascii"), "mimeType": "image/jpeg"}
+            for r in refs
+        ]
+
+    try:
+        images = await asyncio.to_thread(load)
+        result = await _call_extractor({"images": images})
+    except Exception:  # noqa: BLE001 - best effort
+        logger.warning("Preset extraction failed for %s", preset_id, exc_info=True)
+        result = None
+    if not result or not result.get("available") or not isinstance(result.get("recipe"), dict):
+        return ExtractResponse(available=False, summary=str((result or {}).get("summary") or "We couldn't read the mood board. Try again."))
+    try:
+        recipe = Recipe(**_trim_recipe(result["recipe"]))
+    except Exception:  # noqa: BLE001 - never trust model output shape
+        logger.warning("Extractor returned an invalid recipe", exc_info=True)
+        return ExtractResponse(available=False, summary="We couldn't read the mood board. Try again.")
+    audit(ctx, "preset.recipe_suggested", "brand_preset", str(row["id"]), change={"images": len(refs)}, request=request)
+    return ExtractResponse(available=True, recipe=recipe, summary=str(result.get("summary") or "")[:500])
+
+
+def _trim_recipe(raw: dict[str, Any]) -> dict[str, Any]:
+    """Clamp model output to the recipe limits before validation."""
+
+    def text(value: Any, limit: int = _TEXT) -> str | None:
+        cleaned = _clean(value if isinstance(value, str) else None)
+        return cleaned[:limit] or None
+
+    out: dict[str, Any] = {}
+    for key in ("palette", "background", "surfaces", "framing", "depthOfField", "lens", "composition", "postProcessing", "mood"):
+        out[key] = text(raw.get(key))
+    out["notes"] = text(raw.get("notes"), 1200)
+    lighting = raw.get("lighting") if isinstance(raw.get("lighting"), dict) else {}
+    out["lighting"] = {k: text(lighting.get(k)) for k in ("direction", "softness", "temperature")}
+    model = raw.get("model") if isinstance(raw.get("model"), dict) else {}
+    out["model"] = {k: text(model.get(k)) for k in ("persona", "wardrobe", "styling")}
+    colors = raw.get("paletteColors") if isinstance(raw.get("paletteColors"), list) else []
+    out["paletteColors"] = [c.upper() for c in colors if isinstance(c, str) and re.match(_HEX, c)][:8]
+    exclusions = raw.get("exclusions") if isinstance(raw.get("exclusions"), list) else []
+    out["exclusions"] = [e for e in (text(x, 80) for x in exclusions) if e][:30]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Preview history
+# ---------------------------------------------------------------------------
+
+
+@router.get("/orgs/{org_id}/presets/{preset_id}/previews", response_model=PresetPreviewList)
+def list_previews(preset_id: str, ctx: OrgContext = Depends(get_org_context)) -> PresetPreviewList:
+    """Recent "try on products" runs of this preset, newest first."""
+
+    authorize(ctx, "presets.read")
+    row = _load_preset(ctx, preset_id)
+    versions = {str(v["id"]): v for v in _versions(str(row["id"]))}
+    if not versions:
+        return PresetPreviewList(previews=[])
+    runs = (
+        db()
+        .table("batch_runs")
+        .select("*")
+        .eq("org_id", ctx.org_id)
+        .in_("preset_version_id", list(versions))
+        .order("created_at", desc=True)
+        .limit(30)
+        .execute()
+        .data
+        or []
+    )
+    runs = [r for r in runs if (r.get("config_snapshot") or {}).get("purpose") == "preset_preview"][:12]
+    run_ids = [str(r["id"]) for r in runs]
+    slots = db().table("batch_slots").select("*").in_("run_id", run_ids).order("position").execute().data or [] if run_ids else []
+    asset_ids = [str(s["current_asset_id"]) for s in slots if s.get("current_asset_id")]
+    assets = {
+        str(a["id"]): a
+        for a in (db().table("generated_assets").select("id,storage_key").in_("id", asset_ids).execute().data or [] if asset_ids else [])
+    }
+    by_run: dict[str, list[PreviewImage]] = {}
+    for slot in slots:
+        asset = assets.get(str(slot.get("current_asset_id")))
+        by_run.setdefault(str(slot["run_id"]), []).append(
+            PreviewImage(
+                slotId=str(slot["id"]),
+                productTitle=(slot.get("resolved_config") or {}).get("title") or "",
+                state=str(slot["state"]),
+                url=storage.read_url(asset["storage_key"]) if asset else None,
+            )
+        )
+    out = []
+    for run in runs:
+        version = versions.get(str(run.get("preset_version_id")))
+        images = by_run.get(str(run["id"]), [])
+        first_slot = next((s for s in slots if str(s["run_id"]) == str(run["id"])), None)
+        out.append(
+            PresetPreviewRun(
+                runId=str(run["id"]),
+                version=int(version["version"]) if version else None,
+                draft=bool(version and version.get("state") == "draft"),
+                state=str(run["state"]),
+                templateName=((first_slot or {}).get("resolved_config") or {}).get("templateName"),
+                createdAt=run.get("created_at"),
+                images=images,
+            )
+        )
+    return PresetPreviewList(previews=out)

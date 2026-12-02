@@ -29,6 +29,7 @@ from .tasks import (
 )
 from .llm_tasks import run_planner_enrichment, run_planner_ranking
 from .qc import QcEvaluateRequest, QcEvaluateResponse, evaluate as evaluate_quality
+from .preset_extract import PresetExtractRequest, PresetExtractResponse, extract as extract_preset
 
 # uvicorn only configures its own loggers; without this, INFO logs from the
 # generation_server package (e.g. product analysis results) are dropped.
@@ -134,6 +135,13 @@ async def qc_evaluate(payload: QcEvaluateRequest, request: Request) -> QcEvaluat
     """Advisory fidelity check for a Gemzy Business output (never blocks)."""
     _require_secret(request)
     return await evaluate_quality(payload, _settings)
+
+
+@app.post("/presets/extract", response_model=PresetExtractResponse)
+async def presets_extract(payload: PresetExtractRequest, request: Request) -> PresetExtractResponse:
+    """Suggest a Gemzy Business brand preset recipe from mood-board images."""
+    _require_secret(request)
+    return await extract_preset(payload, _settings)
 
 
 @app.post("/planner/enrich", response_model=PlannerEnrichResponse)
