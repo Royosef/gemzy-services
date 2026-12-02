@@ -703,3 +703,12 @@ def test_preview_history_and_run_covers(env):
 
     runs = client.get(f"{_base(env)}/batches").json()["runs"]
     assert runs[0]["coverUrls"] == [f"https://read.test/{key}"]
+
+
+def test_preset_list_carries_cover_art(env):
+    client = env["s"].as_(env["owner"])
+    preset = client.post(f"{_base(env)}/presets", json={"name": "Sand", "recipe": {"paletteColors": ["#EEDDCC"]}}).json()
+    client.post(f"{_base(env)}/presets/{preset['id']}/references", files=[("files", ("m.png", png(), "image/png"))])
+    listed = client.get(f"{_base(env)}/presets").json()["presets"][0]
+    assert listed["paletteColors"] == ["#EEDDCC"]
+    assert len(listed["coverUrls"]) == 1

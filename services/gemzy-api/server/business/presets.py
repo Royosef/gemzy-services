@@ -159,6 +159,9 @@ class Preset(BaseModel):
     currentVersion: int | None = None
     hasDraft: bool
     updatedAt: str | None = None
+    # Card art for lists: first mood-board images and the latest palette swatches.
+    coverUrls: list[str] = Field(default_factory=list)
+    paletteColors: list[str] = Field(default_factory=list)
 
 
 class PresetReference(BaseModel):
@@ -280,6 +283,8 @@ def _version_view(v: dict) -> PresetVersion:
 
 def _preset_view(row: dict, versions: list[dict]) -> Preset:
     current = next((v for v in versions if str(v["id"]) == str(row.get("current_version_id"))), None)
+    latest = max(versions, key=lambda v: int(v.get("version") or 0)) if versions else None
+    colors = ((latest or {}).get("recipe_json") or {}).get("paletteColors") or []
     return Preset(
         id=str(row["id"]),
         brandId=str(row["brand_id"]),
@@ -290,6 +295,8 @@ def _preset_view(row: dict, versions: list[dict]) -> Preset:
         currentVersion=int(current["version"]) if current else None,
         hasDraft=any(v["state"] == "draft" for v in versions),
         updatedAt=row.get("updated_at"),
+        coverUrls=[u for u in (storage.read_url(r["key"]) for r in _references(row)[:4]) if u],
+        paletteColors=[c for c in colors if isinstance(c, str)][:8],
     )
 
 
