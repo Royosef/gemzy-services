@@ -2404,7 +2404,12 @@ def _build_image_edit_generation_payload(
         aspect=payload.aspect,
         dims=payload.dims,
         looks=1,
-        quality=payload.quality,
+        # Upscale is billed as 4K, so it must also render at 4K.
+        quality=(
+            "4K"
+            if any(instruction.id == "upscale_image" for instruction in instructions)
+            else payload.quality
+        ),
         plan=user.plan or "Pro",
         creditsNeeded=required_credits,
         promptOverrides=[_build_image_edit_prompt(payload, instructions, definition=definition)],
