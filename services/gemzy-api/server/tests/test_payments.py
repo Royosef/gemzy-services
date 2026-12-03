@@ -78,6 +78,21 @@ def test_extract_credit_pack_amount_from_configured_product_ids():
     assert payments._extract_credit_pack_amount("credits_XL") == 1500
 
 
+def test_paddle_ids_map_to_tiers_and_credit_packs():
+    assert payments._product_to_tier("pri_01m8wk3tm9qa26tvq0e2edcp8x") == "Starter"
+    assert payments._product_to_tier("pri_01m8wk3vcczg0vx52c6w1gq6zg") == "Pro"
+    assert payments._product_to_tier("pro_01m8wk3vjs62w4znyg25n0ey7t") == "Designer"
+    assert payments._extract_credit_pack_amount("pri_01m8wk3wpfjz7tm3fsqgebqv7m") == 100
+    assert payments._extract_credit_pack_amount("pri_01m8wk3yprgy6c12ttkwc6dv9a") == 1500
+    assert payments._extract_credit_pack_amount("pri_01m8wk3tm9qa26tvq0e2edcp8x") is None
+
+
+def test_unknown_paddle_id_is_not_guessed_from_name():
+    # Paddle product IDs start with "pro_"; that must not grant the Pro tier.
+    assert payments._product_to_tier("pro_01aaaaaaaaaaaaaaaaaaaaaaaa") == "Free"
+    assert payments._product_to_tier("gemzy_pro_monthly") == "Pro"
+
+
 def test_extract_credit_pack_amount_ignores_subscription_like_product_id():
     assert payments._extract_credit_pack_amount("credits_l_pack") is None
     assert payments._extract_credit_pack_amount("designer_monthly") is None

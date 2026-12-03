@@ -13,6 +13,7 @@ from .analytics import enabled as analytics_enabled, record_revenue
 from .auth import get_current_user
 from .credit_packs import match_credit_pack
 from .credits import schedule_next_credit_reset
+from .paddle_catalog import is_paddle_id, paddle_tier
 from .plans import get_plan_initial_credits, is_upgrade, normalize_plan
 from .schemas import UserState
 from .supabase_client import get_client
@@ -58,6 +59,13 @@ class SubscriptionSyncRequest(BaseModel):
 
 def _product_to_tier(product_id: str) -> str:
     """Map RevenueCat product ID to plan tier."""
+    tier = paddle_tier(product_id)
+    if tier:
+        return tier
+    if is_paddle_id(product_id):
+        # Unknown Paddle ID: never guess from the name ("pro_..." would read as Pro).
+        logger.warning("[RC] Unmapped Paddle product id %s; add it to paddle_catalog.py", product_id)
+        return "Free"
     product_lower = product_id.lower()
     if "designer" in product_lower:
         return "Designer"
