@@ -368,3 +368,42 @@ def test_app_store_product_change_keeps_existing_behaviour(monkeypatch: pytest.M
         },
     )
     assert update["plan"] == "Pro"
+
+
+def test_paddle_credit_pack_refund_removes_credits_once(monkeypatch: pytest.MonkeyPatch):
+    fake_client = _FakeClient(
+        {
+            "profiles": [
+                {
+                    "plan": "Designer",
+                    "credits": 1400,
+                    "purchased_credits": 350,
+                    "rc_last_event_ms": 100,
+                    "subscription_expires_at": "2099-01-01T00:00:00+00:00",
+                    "next_credit_reset_at": None,
+                }
+            ]
+        }
+    )
+    metadata: dict = {}
+    monkeypatch.setattr(payments, "get_client", lambda: fake_client)
+    monkeypatch.setattr(payments, "get_admin_user_metadata", lambda _uid: dict(metadata))
+    monkeypatch.setattr(
+        payments, "update_user_metadata", lambda _uid, value: metadata.update(value)
+    )
+    event = {
+        "type": "CANCELLATION",
+        "cancel_reason": "CUSTOMER_SUPPORT",
+        "store": "PADDLE",
+        "app_user_id": "user-1",
+        "product_id": "pri_01m8wk3xh4jxfv3wfcgnhx8s0g",  # 300 credits
+        "transaction_id": "txn_refund_1",
+        "event_timestamp_ms": 200,
+    }
+
+    first = asyncio.run(payments.rc_webhook(_Request({"event": event})))
+    assert first["action"] == "credit_pack_refunded"
+    assert fake_client.calls[-1]["operation"] == ("update", {"purchased_credits": 50, "rc_last_event_ms": 200})
+
+    second = asyncio.run(payments.rc_webhook(_Request({"event": {**event, "event_timestamp_ms": 300}})))
+    assert second["action"] == "already_refunded"

@@ -562,6 +562,30 @@ async def rc_webhook(request: Request) -> dict:
         update_data["subscription_expires_at"] = new_expires_at
 
     # ---------------------
+    # Credit pack refund (web / Paddle). RevenueCat reports a one-time refund as a
+    # CANCELLATION (cancel_reason CUSTOMER_SUPPORT). Take the pack's credits back once,
+    # never below zero, and leave the subscription untouched. App store refunds keep
+    # their existing behaviour.
+    # ---------------------
+    refunded_pack = _extract_credit_pack_amount(product_id) if event_type in {"CANCELLATION", "REFUND"} else None
+    if refunded_pack is not None and (
+        str(event.get("store") or "").upper() == "PADDLE" or is_paddle_id(product_id)
+    ):
+        refund_metadata = get_admin_user_metadata(app_user_id)
+        refund_marker = f"refund:{event.get('transaction_id') or event.get('id') or event_timestamp_ms}"
+        if refund_marker in _get_credit_pack_sync_markers(refund_metadata):
+            logger.info(f"[RC Webhook] credit pack refund already applied for {app_user_id}: {refund_marker}")
+            return {"status": "ok", "action": "already_refunded"}
+        refund_update: dict = {"purchased_credits": max(0, current_purchased_credits - refunded_pack)}
+        if event_timestamp_ms:
+            refund_update["rc_last_event_ms"] = event_timestamp_ms
+        sb.table("profiles").update(refund_update).eq("id", app_user_id).execute()
+        _remember_credit_pack_sync_marker(app_user_id, refund_metadata, refund_marker)
+        print(f"[RC Webhook] CREDIT PACK REFUND: {app_user_id} -{refunded_pack} credits")
+        logger.info(f"[RC Webhook] CREDIT PACK REFUND: {app_user_id} -{refunded_pack} credits")
+        return {"status": "ok", "action": "credit_pack_refunded"}
+
+    # ---------------------
     # INITIAL_PURCHASE
     # ---------------------
     if event_type == "INITIAL_PURCHASE":
