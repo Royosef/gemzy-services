@@ -104,3 +104,22 @@ def test_worker_applies_only_due_pending_changes(monkeypatch):
     assert body["items"] == [{"price_id": STARTER_M, "quantity": 1}]
     assert body["proration_billing_mode"] == "do_not_bill"
     assert pb.PENDING_PRICE_KEY not in body["custom_data"] and body["custom_data"]["rc_user_id"] == "user-1"
+
+
+def test_live_catalog_maps_every_plan_and_pack():
+    from server.credit_packs import CREDIT_PACKS
+    from server.paddle_catalog import PADDLE_PLAN_PRICES, paddle_tier, price_plan
+
+    live = PADDLE_PLAN_PRICES["live"]
+    assert len(live) == 6
+    for (tier, cycle), price_id in live.items():
+        assert paddle_tier(price_id) == tier
+        assert price_plan(price_id) == (tier, cycle)
+    live_pack_prices = {
+        "pri_01m8ybce687vva94xve40kz7hn",
+        "pri_01m8ybcev5r1d1kjbbrze7x9ga",
+        "pri_01m8ybcf6hvfyf43jfgspsrkmb",
+        "pri_01m8ybcfqyt5en43xx2bhbb83b",
+    }
+    mapped = {alias for pack in CREDIT_PACKS for alias in pack["aliases"]} & live_pack_prices
+    assert mapped == live_pack_prices
