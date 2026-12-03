@@ -13,6 +13,7 @@ from .analytics import enabled as analytics_enabled, record_revenue
 from .auth import get_current_user
 from .credit_packs import match_credit_pack
 from .credits import schedule_next_credit_reset
+from .paddle_catalog import is_paddle_id, paddle_tier
 from .plans import get_plan_initial_credits, is_upgrade, normalize_plan
 from .schemas import UserState
 from .supabase_client import get_client
@@ -58,6 +59,13 @@ class SubscriptionSyncRequest(BaseModel):
 
 def _product_to_tier(product_id: str) -> str:
     """Map RevenueCat product ID to plan tier."""
+    tier = paddle_tier(product_id)
+    if tier:
+        return tier
+    if is_paddle_id(product_id):
+        # Unknown Paddle ID: never guess from the name ("pro_..." would read as Pro).
+        logger.warning("[RC] Unmapped Paddle product id %s; add it to paddle_catalog.py", product_id)
+        return "Free"
     product_lower = product_id.lower()
     if "designer" in product_lower:
         return "Designer"
@@ -554,6 +562,30 @@ async def rc_webhook(request: Request) -> dict:
         update_data["subscription_expires_at"] = new_expires_at
 
     # ---------------------
+    # Credit pack refund (web / Paddle). RevenueCat reports a one-time refund as a
+    # CANCELLATION (cancel_reason CUSTOMER_SUPPORT). Take the pack's credits back once,
+    # never below zero, and leave the subscription untouched. App store refunds keep
+    # their existing behaviour.
+    # ---------------------
+    refunded_pack = _extract_credit_pack_amount(product_id) if event_type in {"CANCELLATION", "REFUND"} else None
+    if refunded_pack is not None and (
+        str(event.get("store") or "").upper() == "PADDLE" or is_paddle_id(product_id)
+    ):
+        refund_metadata = get_admin_user_metadata(app_user_id)
+        refund_marker = f"refund:{event.get('transaction_id') or event.get('id') or event_timestamp_ms}"
+        if refund_marker in _get_credit_pack_sync_markers(refund_metadata):
+            logger.info(f"[RC Webhook] credit pack refund already applied for {app_user_id}: {refund_marker}")
+            return {"status": "ok", "action": "already_refunded"}
+        refund_update: dict = {"purchased_credits": max(0, current_purchased_credits - refunded_pack)}
+        if event_timestamp_ms:
+            refund_update["rc_last_event_ms"] = event_timestamp_ms
+        sb.table("profiles").update(refund_update).eq("id", app_user_id).execute()
+        _remember_credit_pack_sync_marker(app_user_id, refund_metadata, refund_marker)
+        print(f"[RC Webhook] CREDIT PACK REFUND: {app_user_id} -{refunded_pack} credits")
+        logger.info(f"[RC Webhook] CREDIT PACK REFUND: {app_user_id} -{refunded_pack} credits")
+        return {"status": "ok", "action": "credit_pack_refunded"}
+
+    # ---------------------
     # INITIAL_PURCHASE
     # ---------------------
     if event_type == "INITIAL_PURCHASE":
@@ -599,7 +631,16 @@ async def rc_webhook(request: Request) -> dict:
     # PRODUCT_CHANGE
     # ---------------------
     elif event_type == "PRODUCT_CHANGE":
-        new_tier = normalize_plan(_product_to_tier(product_id))
+        # For Paddle, RevenueCat reports the old product in product_id and the new one in
+        # new_product_id, and the change is already in effect (our downgrades are applied
+        # at renewal by paddle_billing). App store behaviour is left unchanged.
+        changed_product = product_id
+        new_product_id = event.get("new_product_id")
+        if new_product_id and (
+            str(event.get("store") or "").upper() == "PADDLE" or is_paddle_id(str(new_product_id))
+        ):
+            changed_product = str(event["new_product_id"])
+        new_tier = normalize_plan(_product_to_tier(changed_product))
         
         update_data["plan"] = new_tier  # Update plan immediately
         update_data["subscription_period_type"] = period_type

@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import TypedDict
 
+from .paddle_catalog import PADDLE_CREDIT_PACK_IDS
+
 
 class CreditPackConfig(TypedDict):
     code: str
@@ -47,6 +49,15 @@ CREDIT_PACKS: tuple[CreditPackConfig, ...] = (
         "is_default": False,
     },
 )
+
+
+def _with_paddle_aliases(pack: CreditPackConfig) -> CreditPackConfig:
+    # Web purchases via RevenueCat + Paddle report Paddle IDs; store aliases stay first.
+    extra = PADDLE_CREDIT_PACK_IDS.get(pack["code"], [])
+    return {**pack, "aliases": [*pack["aliases"], *extra]}
+
+
+CREDIT_PACKS = tuple(_with_paddle_aliases(pack) for pack in CREDIT_PACKS)
 
 
 def get_credit_pack_configs() -> list[CreditPackConfig]:

@@ -78,6 +78,21 @@ def test_extract_credit_pack_amount_from_configured_product_ids():
     assert payments._extract_credit_pack_amount("credits_XL") == 1500
 
 
+def test_paddle_ids_map_to_tiers_and_credit_packs():
+    assert payments._product_to_tier("pri_01m8wk3tm9qa26tvq0e2edcp8x") == "Starter"
+    assert payments._product_to_tier("pri_01m8wk3vcczg0vx52c6w1gq6zg") == "Pro"
+    assert payments._product_to_tier("pro_01m8wk3vjs62w4znyg25n0ey7t") == "Designer"
+    assert payments._extract_credit_pack_amount("pri_01m8wk3wpfjz7tm3fsqgebqv7m") == 100
+    assert payments._extract_credit_pack_amount("pri_01m8wk3yprgy6c12ttkwc6dv9a") == 1500
+    assert payments._extract_credit_pack_amount("pri_01m8wk3tm9qa26tvq0e2edcp8x") is None
+
+
+def test_unknown_paddle_id_is_not_guessed_from_name():
+    # Paddle product IDs start with "pro_"; that must not grant the Pro tier.
+    assert payments._product_to_tier("pro_01aaaaaaaaaaaaaaaaaaaaaaaa") == "Free"
+    assert payments._product_to_tier("gemzy_pro_monthly") == "Pro"
+
+
 def test_extract_credit_pack_amount_ignores_subscription_like_product_id():
     assert payments._extract_credit_pack_amount("credits_l_pack") is None
     assert payments._extract_credit_pack_amount("designer_monthly") is None
@@ -291,3 +306,104 @@ def test_initial_pro_trial_grants_dedicated_credits(monkeypatch: pytest.MonkeyPa
     assert update["credits"] == 0
     assert update["trial_credits"] == 100
     assert update["subscription_period_type"] == "TRIAL"
+
+
+def _product_change_update(monkeypatch: pytest.MonkeyPatch, event: dict, plan: str = "Pro") -> dict:
+    expiration_ms = int(datetime(2099, 1, 4, tzinfo=timezone.utc).timestamp() * 1000)
+    fake_client = _FakeClient(
+        {
+            "profiles": [
+                {
+                    "plan": plan,
+                    "credits": 100,
+                    "purchased_credits": 0,
+                    "rc_last_event_ms": None,
+                    "subscription_expires_at": None,
+                    "next_credit_reset_at": None,
+                }
+            ]
+        }
+    )
+    monkeypatch.setattr(payments, "get_client", lambda: fake_client)
+    monkeypatch.setattr(payments, "get_plan_initial_credits", lambda p: {"Designer": 1000, "Pro": 600}.get(p, 50))
+    monkeypatch.setattr(payments, "schedule_next_credit_reset", lambda now=None: "2099-02-01T00:00:00+00:00")
+    asyncio.run(
+        payments.rc_webhook(
+            _Request(
+                {
+                    "event": {
+                        "type": "PRODUCT_CHANGE",
+                        "app_user_id": "user-1",
+                        "expiration_at_ms": expiration_ms,
+                        "event_timestamp_ms": 123,
+                        **event,
+                    }
+                }
+            )
+        )
+    )
+    return fake_client.calls[-1]["operation"][1]
+
+
+def test_paddle_product_change_uses_new_product(monkeypatch: pytest.MonkeyPatch):
+    update = _product_change_update(
+        monkeypatch,
+        {
+            "store": "PADDLE",
+            "product_id": "pri_01m8wk3v7776ydwv6xdjnwqzzh",  # Pro (old)
+            "new_product_id": "pri_01m8wk3w4yq2ynk9qbe0t74nbz",  # Designer (new)
+        },
+    )
+    assert update["plan"] == "Designer"
+    assert update["credits"] == 1000
+
+
+def test_app_store_product_change_keeps_existing_behaviour(monkeypatch: pytest.MonkeyPatch):
+    update = _product_change_update(
+        monkeypatch,
+        {
+            "store": "APP_STORE",
+            "product_id": "gemzy_pro_monthly",
+            "new_product_id": "gemzy_starter_monthly",
+        },
+    )
+    assert update["plan"] == "Pro"
+
+
+def test_paddle_credit_pack_refund_removes_credits_once(monkeypatch: pytest.MonkeyPatch):
+    fake_client = _FakeClient(
+        {
+            "profiles": [
+                {
+                    "plan": "Designer",
+                    "credits": 1400,
+                    "purchased_credits": 350,
+                    "rc_last_event_ms": 100,
+                    "subscription_expires_at": "2099-01-01T00:00:00+00:00",
+                    "next_credit_reset_at": None,
+                }
+            ]
+        }
+    )
+    metadata: dict = {}
+    monkeypatch.setattr(payments, "get_client", lambda: fake_client)
+    monkeypatch.setattr(payments, "get_admin_user_metadata", lambda _uid: dict(metadata))
+    monkeypatch.setattr(
+        payments, "update_user_metadata", lambda _uid, value: metadata.update(value)
+    )
+    event = {
+        "type": "CANCELLATION",
+        "cancel_reason": "CUSTOMER_SUPPORT",
+        "store": "PADDLE",
+        "app_user_id": "user-1",
+        "product_id": "pri_01m8wk3xh4jxfv3wfcgnhx8s0g",  # 300 credits
+        "transaction_id": "txn_refund_1",
+        "event_timestamp_ms": 200,
+    }
+
+    first = asyncio.run(payments.rc_webhook(_Request({"event": event})))
+    assert first["action"] == "credit_pack_refunded"
+    assert fake_client.calls[-1]["operation"] == ("update", {"purchased_credits": 50, "rc_last_event_ms": 200})
+
+    second = asyncio.run(payments.rc_webhook(_Request({"event": {**event, "event_timestamp_ms": 300}})))
+    assert second["action"] == "already_refunded"

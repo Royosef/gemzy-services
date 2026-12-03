@@ -32,6 +32,7 @@ from . import (
     inspirations,
     looks,
     notifications,
+    paddle_billing,
     payments,
     plans_router,
     prompt_engines,
@@ -143,6 +144,7 @@ app.include_router(web_purchase.router)
 app.include_router(looks.router)
 app.include_router(looks.creation_look_presets_router)
 app.include_router(payments.router)
+app.include_router(paddle_billing.router)
 app.include_router(notifications.router)
 app.include_router(prompt_engines.router)
 app.include_router(dashboard_meta.router)
@@ -221,6 +223,36 @@ async def start_credit_reset_worker() -> None:
     _credit_reset_worker_task = asyncio.create_task(
         worker(), name="credit-reset-worker"
     )
+
+
+_paddle_plan_change_worker_task: asyncio.Task | None = None
+
+
+@app.on_event("startup")
+async def start_paddle_plan_change_worker() -> None:
+    """Apply scheduled web downgrades (Paddle) shortly before each renewal."""
+    global _paddle_plan_change_worker_task
+    interval = float(os.getenv("PADDLE_PLAN_CHANGE_POLL_SECONDS", "900"))
+    if not paddle_billing.is_configured() or interval <= 0:
+        logger.info("Paddle plan-change worker disabled (PADDLE_API_KEY not set)")
+        return
+
+    async def worker() -> None:
+        while True:
+            try:
+                applied = await asyncio.to_thread(paddle_billing.process_due_plan_changes)
+                if applied:
+                    logger.info("Applied %s scheduled Paddle plan change(s)", applied)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Failed to apply scheduled Paddle plan changes")
+            try:
+                await asyncio.sleep(interval)
+            except asyncio.CancelledError:
+                raise
+
+    _paddle_plan_change_worker_task = asyncio.create_task(worker(), name="paddle-plan-change-worker")
 
 
 @app.on_event("startup")
