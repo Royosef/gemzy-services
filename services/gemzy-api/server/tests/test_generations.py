@@ -782,8 +782,9 @@ def test_image_edit_upscale_charges_as_4k(
         credits={"user-123": 20},
         edit_trials={"user-123": 0},
     )
+    http_client = _MockAsyncClient()
     monkeypatch.setattr(generations, "get_client", lambda: credit_client)
-    monkeypatch.setattr("server.generations.httpx.AsyncClient", lambda *a, **kw: _MockAsyncClient())
+    monkeypatch.setattr("server.generations.httpx.AsyncClient", lambda *a, **kw: http_client)
     monkeypatch.setattr("server.generations._persist_generation_result", lambda job, result: result)
     monkeypatch.setattr("server.generations._publish_image_edit_completed_notification", lambda job: None)
     reset_jobs()
@@ -800,6 +801,8 @@ def test_image_edit_upscale_charges_as_4k(
     assert body["remainingCredits"] == 13
     assert body["editCreditCost"] == 7
     assert credit_client.credits["user-123"] == 13
+    # Billed as 4K, so the worker must be asked to render 4K too.
+    assert http_client.calls[0][1]["request"]["quality"] == "4k"
 
 
 def test_image_edit_targets_source_collection(monkeypatch: pytest.MonkeyPatch) -> None:

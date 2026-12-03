@@ -150,6 +150,48 @@ def test_generate_returns_bytes():
     assert client.calls[0]["config"].kwargs["image_config"].kwargs["output_mime_type"] == "image/png"
 
 
+
+@pytest.mark.parametrize("image_size", ["1K", "2K", "4K"])
+def test_generate_requests_the_chosen_output_size(image_size):
+    response = DummyResponse([DummyPart(inline_data=DummyInlineData(b"image-bytes"))])
+    client = DummyClient(response)
+    runner = GoogleGeminiRunner(api_key="secret", model="gemini-test", client=client)
+
+    asyncio.run(
+        runner.generate(
+            prompt="prompt",
+            negative_prompt="",
+            product_images=[],
+            model_image=b"",
+            aspect="4:5",
+            look_index=0,
+            image_size=image_size,
+        )
+    )
+
+    image_config = client.calls[0]["config"].kwargs["image_config"].kwargs
+    assert image_config["image_size"] == image_size
+    assert image_config["aspect_ratio"] == "4:5"
+
+
+def test_generate_without_size_leaves_the_gemini_default():
+    response = DummyResponse([DummyPart(inline_data=DummyInlineData(b"image-bytes"))])
+    client = DummyClient(response)
+    runner = GoogleGeminiRunner(api_key="secret", model="gemini-test", client=client)
+
+    asyncio.run(
+        runner.generate(
+            prompt="prompt",
+            negative_prompt="",
+            product_images=[],
+            model_image=b"",
+            aspect="1:1",
+            look_index=0,
+        )
+    )
+
+    assert "image_size" not in client.calls[0]["config"].kwargs["image_config"].kwargs
+
 def test_generate_round_robins_configured_models():
     response = DummyResponse([DummyPart(inline_data=DummyInlineData(b"image-bytes"))])
     client = DummyClient(response)

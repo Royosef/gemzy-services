@@ -11,7 +11,13 @@ from .callbacks import CallbackEvent, safe_send_event
 from .prompt_builder import build_negative_prompt, build_prompts, render_prompt_request
 from .comfy_runner import ComfyWorkflowRunner
 from .google_runner import GoogleGeminiError, GoogleGeminiRunner
-from .models import GenerationJobPayload, GenerationRequest, GenerationResult
+from .models import (
+    IMAGE_SIZE_BY_QUALITY,
+    GenerationJobPayload,
+    GenerationRequest,
+    GenerationResult,
+    ImageSize,
+)
 from .product_analysis import (
     analyze_product_images,
     append_product_analysis,
@@ -38,6 +44,7 @@ class GenerationRunner(Protocol):
         model_image_mime_type: str | None = None,
         aspect: Literal["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "9:16", "16:9", "21:9"],
         look_index: int,
+        image_size: ImageSize | None = None,
     ) -> bytes:
         ...
 
@@ -100,6 +107,7 @@ async def _generate_single_look(
     model_image_mime_type: str | None,
     aspect: Literal["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "9:16", "16:9", "21:9"],
     look_index: int,
+    image_size: ImageSize | None = None,
 ) -> bytes:
     return await runner.generate(
         prompt=prompt,
@@ -111,6 +119,7 @@ async def _generate_single_look(
         model_image_mime_type=model_image_mime_type,
         aspect=aspect,
         look_index=look_index,
+        image_size=image_size,
     )
 
 
@@ -424,6 +433,7 @@ async def generate_looks(
     product_image_labels: list[str] | None = None,
     model_image_mime_type: str | None,
     aspect: Literal["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "9:16", "16:9", "21:9"],
+    image_size: ImageSize | None = None,
 ) -> list[bytes]:
     if not prompts:
         return []
@@ -444,6 +454,7 @@ async def generate_looks(
                     model_image_mime_type=model_image_mime_type,
                     aspect=aspect,
                     look_index=index,
+                    image_size=image_size,
                 )
             )
         return results
@@ -463,6 +474,7 @@ async def generate_looks(
                 model_image_mime_type=model_image_mime_type,
                 aspect=aspect,
                 look_index=index,
+                image_size=image_size,
             )
 
     tasks = [asyncio.create_task(_run(index, prompt)) for index, prompt in enumerate(prompts)]
@@ -589,6 +601,7 @@ async def process_generation_job(payload: GenerationJobPayload) -> None:
             product_image_labels=product_image_labels,
             model_image_mime_type=model_image_mime_type,
             aspect=request.aspect,
+            image_size=IMAGE_SIZE_BY_QUALITY.get(request.quality),
         )
 
         for index, image_bytes in enumerate(generated_images):
