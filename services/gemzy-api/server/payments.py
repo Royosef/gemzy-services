@@ -607,7 +607,16 @@ async def rc_webhook(request: Request) -> dict:
     # PRODUCT_CHANGE
     # ---------------------
     elif event_type == "PRODUCT_CHANGE":
-        new_tier = normalize_plan(_product_to_tier(product_id))
+        # For Paddle, RevenueCat reports the old product in product_id and the new one in
+        # new_product_id, and the change is already in effect (our downgrades are applied
+        # at renewal by paddle_billing). App store behaviour is left unchanged.
+        changed_product = product_id
+        new_product_id = event.get("new_product_id")
+        if new_product_id and (
+            str(event.get("store") or "").upper() == "PADDLE" or is_paddle_id(str(new_product_id))
+        ):
+            changed_product = str(event["new_product_id"])
+        new_tier = normalize_plan(_product_to_tier(changed_product))
         
         update_data["plan"] = new_tier  # Update plan immediately
         update_data["subscription_period_type"] = period_type

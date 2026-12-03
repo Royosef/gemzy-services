@@ -51,6 +51,33 @@ PADDLE_CREDIT_PACK_IDS: dict[str, list[str]] = {
 }
 
 
+# (tier, cycle) -> Paddle price, per Paddle environment. Used for web plan changes.
+PADDLE_PLAN_PRICES: dict[str, dict[tuple[str, str], str]] = {
+    "sandbox": {
+        ("Starter", "monthly"): "pri_01m8wk3tm9qa26tvq0e2edcp8x",
+        ("Starter", "yearly"): "pri_01m8wk3tt9wdxxfm64hap0p20c",
+        ("Pro", "monthly"): "pri_01m8wk3v7776ydwv6xdjnwqzzh",
+        ("Pro", "yearly"): "pri_01m8wk3vcczg0vx52c6w1gq6zg",
+        ("Designer", "monthly"): "pri_01m8wk3w4yq2ynk9qbe0t74nbz",
+        ("Designer", "yearly"): "pri_01m8wk3wa26njjrkazhnay1fxz",
+    },
+    "live": {},
+}
+
+
+def plan_price_id(environment: str, tier: str, cycle: str) -> str | None:
+    return PADDLE_PLAN_PRICES.get(environment, {}).get((tier, cycle))
+
+
+def price_plan(price_id: str | None) -> tuple[str, str] | None:
+    """(tier, cycle) for a Paddle plan price in any environment."""
+    for prices in PADDLE_PLAN_PRICES.values():
+        for key, value in prices.items():
+            if value == price_id:
+                return key
+    return None
+
+
 def is_paddle_id(product_id: str | None) -> bool:
     return bool(product_id) and bool(_PADDLE_ID.match(product_id.strip().lower()))
 
@@ -64,7 +91,10 @@ def paddle_tier(product_id: str | None) -> str | None:
 
 __all__ = [
     "PADDLE_CREDIT_PACK_IDS",
+    "PADDLE_PLAN_PRICES",
     "PADDLE_SUBSCRIPTION_TIERS",
     "is_paddle_id",
     "paddle_tier",
+    "plan_price_id",
+    "price_plan",
 ]

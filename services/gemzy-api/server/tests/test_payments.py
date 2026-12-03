@@ -306,3 +306,65 @@ def test_initial_pro_trial_grants_dedicated_credits(monkeypatch: pytest.MonkeyPa
     assert update["credits"] == 0
     assert update["trial_credits"] == 100
     assert update["subscription_period_type"] == "TRIAL"
+
+
+def _product_change_update(monkeypatch: pytest.MonkeyPatch, event: dict, plan: str = "Pro") -> dict:
+    expiration_ms = int(datetime(2099, 1, 4, tzinfo=timezone.utc).timestamp() * 1000)
+    fake_client = _FakeClient(
+        {
+            "profiles": [
+                {
+                    "plan": plan,
+                    "credits": 100,
+                    "purchased_credits": 0,
+                    "rc_last_event_ms": None,
+                    "subscription_expires_at": None,
+                    "next_credit_reset_at": None,
+                }
+            ]
+        }
+    )
+    monkeypatch.setattr(payments, "get_client", lambda: fake_client)
+    monkeypatch.setattr(payments, "get_plan_initial_credits", lambda p: {"Designer": 1000, "Pro": 600}.get(p, 50))
+    monkeypatch.setattr(payments, "schedule_next_credit_reset", lambda now=None: "2099-02-01T00:00:00+00:00")
+    asyncio.run(
+        payments.rc_webhook(
+            _Request(
+                {
+                    "event": {
+                        "type": "PRODUCT_CHANGE",
+                        "app_user_id": "user-1",
+                        "expiration_at_ms": expiration_ms,
+                        "event_timestamp_ms": 123,
+                        **event,
+                    }
+                }
+            )
+        )
+    )
+    return fake_client.calls[-1]["operation"][1]
+
+
+def test_paddle_product_change_uses_new_product(monkeypatch: pytest.MonkeyPatch):
+    update = _product_change_update(
+        monkeypatch,
+        {
+            "store": "PADDLE",
+            "product_id": "pri_01m8wk3v7776ydwv6xdjnwqzzh",  # Pro (old)
+            "new_product_id": "pri_01m8wk3w4yq2ynk9qbe0t74nbz",  # Designer (new)
+        },
+    )
+    assert update["plan"] == "Designer"
+    assert update["credits"] == 1000
+
+
+def test_app_store_product_change_keeps_existing_behaviour(monkeypatch: pytest.MonkeyPatch):
+    update = _product_change_update(
+        monkeypatch,
+        {
+            "store": "APP_STORE",
+            "product_id": "gemzy_pro_monthly",
+            "new_product_id": "gemzy_starter_monthly",
+        },
+    )
+    assert update["plan"] == "Pro"
