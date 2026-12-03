@@ -7,7 +7,7 @@ with ``pro_``, which the name matcher would read as the Pro tier.
 
 Sandbox and live IDs are both listed: they never collide, and one table keeps every
 environment working without extra configuration. Add the live IDs when the catalog
-is copied to the live Paddle account.
+is copied to the live Paddle account (done 2026-12-03).
 """
 from __future__ import annotations
 
@@ -27,7 +27,16 @@ PADDLE_SUBSCRIPTION_TIERS: dict[str, str] = {
     "pro_01m8wk3vjs62w4znyg25n0ey7t": "Designer",
     "pri_01m8wk3w4yq2ynk9qbe0t74nbz": "Designer",  # monthly
     "pri_01m8wk3wa26njjrkazhnay1fxz": "Designer",  # yearly
-    # --- live: add after copying the catalog to live ---
+    # --- live ---
+    "pro_01m8ybcb5xr6xpy88zn07sjdf3": "Starter",
+    "pri_01m8ybcbbapf5tvp9gypkkvy65": "Starter",  # monthly
+    "pri_01m8ybcbh8d5qzf08vpgn1b9p6": "Starter",  # yearly
+    "pro_01m8ybcbsbx6jn0n9k2n05cz30": "Pro",
+    "pri_01m8ybcc19t8ktw2f99f72m89n": "Pro",  # monthly
+    "pri_01m8ybcc6ws71w0mspctr2tst2": "Pro",  # yearly
+    "pro_01m8ybccek9jw1q6yxzsfecc5w": "Designer",
+    "pri_01m8ybcckgea69rarm24krj2zn": "Designer",  # monthly
+    "pri_01m8ybccsb0yq56g0pfzqkxw1k": "Designer",  # yearly
 }
 
 # Credit pack code (see credit_packs.py) -> Paddle IDs.
@@ -35,18 +44,26 @@ PADDLE_CREDIT_PACK_IDS: dict[str, list[str]] = {
     "small": [
         "pro_01m8wk3whg0rvbjy5wcrd5mqpe",  # sandbox
         "pri_01m8wk3wpfjz7tm3fsqgebqv7m",  # sandbox
+        "pro_01m8ybcd24cc15kj22cyck01qg",  # live
+        "pri_01m8ybce687vva94xve40kz7hn",  # live
     ],
     "medium": [
         "pro_01m8wk3xbzwcx8rbpcbvy5v74k",  # sandbox
         "pri_01m8wk3xh4jxfv3wfcgnhx8s0g",  # sandbox
+        "pro_01m8ybcejz0cw66y69mrn4723e",  # live
+        "pri_01m8ybcev5r1d1kjbbrze7x9ga",  # live
     ],
     "large": [
         "pro_01m8wk3y5z7j90f1dgqf3gm5ck",  # sandbox
         "pri_01m8wk3yavqxq931pje8wfs8qb",  # sandbox
+        "pro_01m8ybcf1p7e30mnr112famrh4",  # live
+        "pri_01m8ybcf6hvfyf43jfgspsrkmb",  # live
     ],
     "extra_large": [
         "pro_01m8wk3yj1g52akqx4w53q7m34",  # sandbox
         "pri_01m8wk3yprgy6c12ttkwc6dv9a",  # sandbox
+        "pro_01m8ybcffr0ffczdhcwp2dmzkr",  # live
+        "pri_01m8ybcfqyt5en43xx2bhbb83b",  # live
     ],
 }
 
@@ -61,7 +78,14 @@ PADDLE_PLAN_PRICES: dict[str, dict[tuple[str, str], str]] = {
         ("Designer", "monthly"): "pri_01m8wk3w4yq2ynk9qbe0t74nbz",
         ("Designer", "yearly"): "pri_01m8wk3wa26njjrkazhnay1fxz",
     },
-    "live": {},
+    "live": {
+        ("Starter", "monthly"): "pri_01m8ybcbbapf5tvp9gypkkvy65",
+        ("Starter", "yearly"): "pri_01m8ybcbh8d5qzf08vpgn1b9p6",
+        ("Pro", "monthly"): "pri_01m8ybcc19t8ktw2f99f72m89n",
+        ("Pro", "yearly"): "pri_01m8ybcc6ws71w0mspctr2tst2",
+        ("Designer", "monthly"): "pri_01m8ybcckgea69rarm24krj2zn",
+        ("Designer", "yearly"): "pri_01m8ybccsb0yq56g0pfzqkxw1k",
+    },
 }
 
 
