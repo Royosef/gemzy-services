@@ -178,6 +178,19 @@ class AuditEvent(BaseModel):
 
 class AuditResponse(BaseModel):
     events: list[AuditEvent]
+    # Matching events in total (for "load more"); None when not counted.
+    total: int | None = None
+
+
+# Activity areas -> action prefixes (the "what" filter).
+AUDIT_AREAS: dict[str, tuple[str, ...]] = {
+    "runs": ("batch.", "review.", "assets."),
+    "catalog": ("catalog.", "collection."),
+    "presets": ("preset.",),
+    "team": ("member.",),
+    "credits": ("billing.",),
+    "organization": ("org.", "brand."),
+}
 
 
 class PermissionCatalogResponse(BaseModel):
@@ -755,25 +768,60 @@ def get_usage(ctx: OrgContext = Depends(get_org_context), limit: int = Query(50,
     )
 
 
+def _parse_bound(value: str | None, *, end_of_day: bool) -> str | None:
+    """'2026-12-01' or a full ISO time -> ISO timestamp (UTC when no zone)."""
+
+    if not value:
+        return None
+    raw = value.strip()
+    try:
+        if len(raw) == 10:
+            day = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return (day + timedelta(days=1) if end_of_day else day).isoformat()
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise bad_request("Dates must look like 2026-12-01.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
+
+
 @router.get("/orgs/{org_id}/audit", response_model=AuditResponse)
 def get_audit(
     ctx: OrgContext = Depends(get_org_context),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    actor: str | None = Query(None, description="A member's user id, 'gemzy' or 'system'."),
+    area: str | None = Query(None, description="runs | catalog | presets | team | credits | organization"),
+    since: str | None = Query(None, description="ISO date or time (inclusive)."),
+    until: str | None = Query(None, description="ISO date or time (exclusive; a bare date means the end of that day)."),
 ) -> AuditResponse:
     authorize(ctx, "audit.read")
-    rows = (
-        db()
-        .table("audit_events")
-        .select("*")
-        .eq("org_id", ctx.org_id)
-        .order("created_at", desc=True)
-        .range(offset, offset + limit - 1)
-        .execute()
-        .data
-        or []
-    )
+    query = db().table("audit_events").select("*", count="exact").eq("org_id", ctx.org_id)
+    if actor:
+        if actor == "gemzy":
+            query = query.eq("actor_type", "admin")
+        elif actor == "system":
+            query = query.eq("actor_type", "system")
+        elif is_uuid(actor):
+            query = query.eq("actor_user_id", actor).eq("actor_type", "user")
+        else:
+            raise bad_request("Unknown actor.")
+    if area:
+        prefixes = AUDIT_AREAS.get(area)
+        if prefixes is None:
+            raise bad_request("Unknown activity area.")
+        query = query.or_(",".join(f"action.like.{p}*" for p in prefixes))
+    since_ts = _parse_bound(since, end_of_day=False)
+    until_ts = _parse_bound(until, end_of_day=True)
+    if since_ts:
+        query = query.gte("created_at", since_ts)
+    if until_ts:
+        query = query.lt("created_at", until_ts)
+    resp = query.order("created_at", desc=True).range(offset, offset + limit - 1).execute()
+    rows = resp.data or []
     return AuditResponse(
+        total=getattr(resp, "count", None),
         events=[
             AuditEvent(
                 id=str(r["id"]),

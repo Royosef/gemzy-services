@@ -232,3 +232,42 @@ def test_charge_org_refuses_overdraft(env):
     with pytest.raises(Exception) as exc:
         core.charge_org(ctx, op_key="run:2", amount=8, category="batch")
     assert getattr(exc.value, "status_code", None) == 409
+
+
+def test_activity_filters_by_who_what_and_when(monkeypatch):
+    from server.business.routers import BUSINESS_ROUTERS
+    from server.tests.business_support import Session, add_business_org, add_user, install, make_db
+
+    fake = make_db()
+    install(monkeypatch, fake)
+    session = Session(fake, BUSINESS_ROUTERS)
+    owner = add_user(fake, "Owner")
+    member = add_user(fake, "Member")
+    org = add_business_org(fake, owner, members=[(member, "admin")])
+    rows = [
+        ("batch.launched", owner.id, "user", "2026-11-01T10:00:00+00:00"),
+        ("review.approved", member.id, "user", "2026-11-15T10:00:00+00:00"),
+        ("preset.published", member.id, "user", "2026-11-20T10:00:00+00:00"),
+        ("billing.credits_granted", None, "admin", "2026-11-21T10:00:00+00:00"),
+    ]
+    for action, actor, actor_type, created in rows:
+        fake.table("audit_events").insert(
+            {"id": action, "org_id": org["id"], "action": action, "resource_type": "x", "actor_user_id": actor, "actor_type": actor_type, "change_json": {}, "created_at": created}
+        ).execute()
+    client = session.as_(owner)
+    url = f"/business/v1/orgs/{org['id']}/audit"
+
+    def actions(**params):
+        body = client.get(url, params=params).json()
+        return [e["action"] for e in body["events"]], body["total"]
+
+    assert actions() == (["billing.credits_granted", "preset.published", "review.approved", "batch.launched"], 4)
+    assert actions(actor=member.id)[0] == ["preset.published", "review.approved"]
+    assert actions(actor="gemzy")[0] == ["billing.credits_granted"]
+    assert actions(area="runs")[0] == ["review.approved", "batch.launched"]
+    assert actions(area="presets", actor=member.id)[0] == ["preset.published"]
+    assert actions(since="2026-11-15", until="2026-11-20")[0] == ["preset.published", "review.approved"]
+    assert actions(limit=1, offset=1) == (["preset.published"], 4)
+    assert client.get(url, params={"area": "nope"}).status_code == 400
+    assert client.get(url, params={"since": "yesterday"}).status_code == 400
+    assert client.get(url, params={"actor": "bob"}).status_code == 400

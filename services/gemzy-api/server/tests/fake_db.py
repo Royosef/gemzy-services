@@ -94,6 +94,28 @@ class _Query:
         self.filters.append(lambda r: r.get(col) is not None and r.get(col) < val)
         return self
 
+    def or_(self, expr: str) -> "_Query":
+        """PostgREST ``or`` with ``col.like.pattern`` / ``col.eq.value`` terms."""
+
+        import fnmatch
+
+        terms = []
+        for term in expr.split(","):
+            col, op, value = term.split(".", 2)
+            terms.append((col, op, value))
+
+        def match(r: dict) -> bool:
+            for col, op, value in terms:
+                current = str(r.get(col) or "")
+                if op == "like" and fnmatch.fnmatchcase(current, value.replace("%", "*")):
+                    return True
+                if op == "eq" and current == value:
+                    return True
+            return False
+
+        self.filters.append(match)
+        return self
+
     def order(self, col: str, desc: bool = False) -> "_Query":
         self.orders.append((col, desc))
         return self
